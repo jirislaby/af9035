@@ -1929,5 +1929,6 @@ static struct usb_driver af9035_usb_driver = {
 };
 
 module_usb_driver(af9035_usb_driver);
+MODULE_DESCRIPTION("AF9035 based USB video grabber driver");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(AF9035_FIRMWARE);
