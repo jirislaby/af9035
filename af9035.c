@@ -1790,6 +1790,31 @@ static void af9035_dev_exit(struct af9035 *af9035)
 	af9035_stream_free(af9035);
 }
 
+static int af9035_check_endpoints(struct usb_interface *intf)
+{
+	static const u8 bulk_eps[] = { 0x02, 0x81, 0 };
+	const struct usb_host_interface *alt = intf->cur_altsetting;
+
+	if (!usb_check_bulk_endpoints(intf, bulk_eps))
+		return -ENODEV;
+
+	for (unsigned i = 0; i < alt->desc.bNumEndpoints; i++) {
+		const struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
+
+		if (ep->bEndpointAddress != (USB_DIR_IN | 0x6))
+			continue;
+
+		if (!usb_endpoint_xfer_isoc(ep) ||
+		    usb_endpoint_maxp(ep) * usb_endpoint_maxp_mult(ep) >
+		    STREAM_BUF_SIZE)
+			return -ENODEV;
+
+		return 0;
+	}
+
+	return -ENODEV;
+}
+
 static int af9035_probe(struct usb_interface *intf,
 			const struct usb_device_id *id)
 {
@@ -1801,7 +1826,8 @@ static int af9035_probe(struct usb_interface *intf,
 
 	if (intf->cur_altsetting->desc.bAlternateSetting != 1) {
 		dev_dbg(&intf->dev, "switching to altset 1\n");
-		ret = usb_set_interface(interface_to_usbdev(intf), 0, 1);
+		ret = usb_set_interface(interface_to_usbdev(intf),
+				intf->cur_altsetting->desc.bInterfaceNumber, 1);
 		if (ret) {
 			dev_info(&intf->dev, "%s: cannot set altset to 1\n",
 				 __func__);
@@ -1810,6 +1836,12 @@ static int af9035_probe(struct usb_interface *intf,
 
 		dev_info(&intf->dev, "%s: altset=%u\n", __func__,
 			 intf->cur_altsetting->desc.bAlternateSetting);
+	}
+
+	ret = af9035_check_endpoints(intf);
+	if (ret) {
+		dev_err(&intf->dev, "unexpected endpoints\n");
+		return ret;
 	}
 
 	af9035 = kzalloc(sizeof(*af9035), GFP_KERNEL);
