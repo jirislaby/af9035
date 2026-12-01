@@ -147,11 +147,13 @@ struct af9035 {
 
 	unsigned packet_buf_ptr;
 	u8 packet_buf[PACKET_SIZE];
-	bool synced, last_tb, previous_tb;
-	unsigned sequence, vsize, asize, ssize;
-	/* buffer being filled and the field offset its filling started at */
+	unsigned sequence;
+	/* video packets in the current field and its field bit */
+	unsigned vpkts;
+	bool field, previous_field;
+	/* buffer being filled; filling_ok if it got the field from its start */
 	struct af9035_buf *filling;
-	unsigned filling_from;
+	bool filling_ok;
 	off_t off;
 };
 
@@ -699,6 +701,8 @@ static void af9035_reclaim_buffers(struct af9035 *af9035,
 	unsigned long flags;
 
 	spin_lock_irqsave(&af9035->buflock, flags);
+	af9035->cur_buf = af9035->cur_frame = NULL;
+	af9035->filling = NULL;
 	while (!list_empty(&af9035->bufs)) {
 		struct af9035_buf *buf = list_first_entry(&af9035->bufs,
 				struct af9035_buf, list);
@@ -956,58 +960,69 @@ static void af9035_video_free(struct af9035 *af9035)
 
 /* =========================== FRAME decode =========================== */
 
+/*
+ * Packet header, 32 bits, big endian:
+ *  31:24  0xfa
+ *  23:20  payload size in 4-byte words, bits 3:0
+ *  19:17  index of the packet within the line (0-7, 8 x 180 B = 1440 B)
+ *     16  always 0
+ *  15:11  line number, bits 4:0
+ *     10  field
+ *   9:8   payload size in 4-byte words, bits 5:4
+ *   7:4   packet type (TYPE_*)
+ *   3:0   line number, bits 8:5
+ */
 struct af9035_packet {
 	union {
-		struct {
-			uint8_t FA;
-			/*
-			 * 4 bits: size_bot
-			 * 4 bits: seq_bot
-			 * 5 bits: seq_top
-			 * 1 bits: top bottom field?
-			 * 2 bits: size_top
-			 * 1 bit: REAL
-			 * 1 bit: AUDIO
-			 * 1 bit: SYNC
-			 * 1 bit: ??
-			 * 4 bits: synch
-			 */
-			uint8_t res[3];
-		};
-		uint32_t val;
+		u8 FA;
+		__be32 val;
 	};
-	uint8_t data[];
-} __attribute__((packed));
+	u8 data[];
+} __packed;
 
-#define HEADER_FA(val)		(((val) & 0xff000000) >> 24)
-#define HEADER_WORDS(val)	(((val) & 0x00f00000) >> 20)
-#define HEADER_SEQ_BOT(val)	(((val) & 0x000f0000) >> 16)
-#define  HEADER_SEQ_BOT_BITS	4
-#define HEADER_SEQ_TOP(val)	(((val) & 0x0000f800) >> 11)
-#define HEADER_TB(val)		(((val) & 0x00000400) >> 10)
-#define HEADER_HISIZE(val)	(((val) & 0x00000300) >>  8)
-#define HEADER_REAL(val)	(((val) & 0x00000080) >>  7)
-#define HEADER_AUDIO(val)	(((val) & 0x00000040) >>  6)
-#define HEADER_SYNC(val)	(((val) & 0x00000020) >>  5)
-#define HEADER_unk1(val)	(((val) & 0x00000010) >>  4)
-#define HEADER_XXX_MASK(val)	(((val) & 0x000000f0) >>  4)
-#define HEADER_SY(val)		(((val) & 0x0000000f) >>  0)
+#define HEADER_FA(val)		(((val) >> 24) & 0xff)
+#define HEADER_PKT_IDX(val)	(((val) >> 17) & 0x7)
+#define HEADER_FIELD(val)	(((val) >> 10) & 0x1)
+#define HEADER_TYPE(val)	(((val) >>  4) & 0xf)
 
-static inline uint16_t HEADER_SEQ(const uint32_t val)
+static inline unsigned HEADER_SIZE(const u32 val)
 {
-	uint16_t seq = HEADER_SEQ_TOP(val);
-
-	seq <<= HEADER_SEQ_BOT_BITS;
-	seq |= HEADER_SEQ_BOT(val);
-
-	WARN_ON(seq & 1);
-
-	return seq >> 1;
+	return (((val >> 8) & 0x3) << 6) | (((val >> 20) & 0xf) << 2);
 }
 
-static inline unsigned HEADER_SIZE(const uint32_t val)
+static inline unsigned HEADER_LINE(const u32 val)
 {
-	return (HEADER_HISIZE(val) << 6) | (HEADER_WORDS(val) << 2);
+	return ((val & 0xf) << 5) | ((val >> 11) & 0x1f);
+}
+
+/*
+ * The type is a "thermometer" code, i.e. the bits are not independent flags.
+ */
+enum {
+	/*
+	 * Once per field after the audio: a 32-bit LE field counter. Sometimes
+	 * the header claims 4 bytes, but the payload is missing.
+	 */
+	TYPE_COUNTER	= 0x0,
+	TYPE_VIDEO	= 0x8, /* active video line, UYVY */
+	TYPE_AUDIO	= 0xc, /* S16_LE, 48 kHz, stereo */
+	TYPE_VBI	= 0xe, /* vertical blanking line (raw samples) */
+	/*
+	 * BT.656 ancillary data packet, one before each VBI line: 00 ff ff,
+	 * DID, DBN, DC, user data, checksum, filler.
+	 */
+	TYPE_ANC	= 0xf,
+};
+
+#define VIDEO_PKT_SIZE		180
+#define LINE_BYTES		(720 * 2)
+#define PKTS_PER_LINE		(LINE_BYTES / VIDEO_PKT_SIZE)
+#define FIELD_LINES		288
+
+/* active video is on lines 23-310 in field 0 and 24-311 in field 1 */
+static inline unsigned first_active_line(unsigned field)
+{
+	return 23 + field;
 }
 
 static void copy_to_local(struct af9035 *af9035, const uint8_t *isoc_data,
@@ -1067,88 +1082,101 @@ static void write_audio(struct af9035 *chip, const uint8_t *data,
 	snd_pcm_stream_unlock_irqrestore(substream, flags);
 }
 
+static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
+		      unsigned size)
+{
+	unsigned row = HEADER_LINE(val) - first_active_line(HEADER_FIELD(val));
+	unsigned idx = HEADER_PKT_IDX(val);
+
+	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != VBUF_SIZE);
+
+	if (size != VIDEO_PKT_SIZE || row >= FIELD_LINES ||
+	    idx >= PKTS_PER_LINE) {
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "%s: bad video packet val=%.8x\n",
+				    __func__, val);
+		return;
+	}
+
+	af9035->vpkts++;
+	af9035->field = HEADER_FIELD(val);
+
+	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame)
+		return;
+
+	/* a fresh buffer is fine only if it gets the field from the start */
+	if (af9035->filling != af9035->cur_buf) {
+		af9035->filling = af9035->cur_buf;
+		af9035->filling_ok = !row && !idx;
+	}
+
+	memcpy(af9035->cur_frame + row * LINE_BYTES + idx * VIDEO_PKT_SIZE,
+	       data, size);
+}
+
+static void end_of_field(struct af9035 *af9035)
+{
+	struct af9035_buf *buf = af9035->cur_buf;
+
+	if (!af9035->vpkts)
+		return;
+
+	af9035->vpkts = 0;
+
+	if (!atomic_read(&af9035->video_stream))
+		return;
+
+	if (!buf) {
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "%s: NO BUF, dropped field\n", __func__);
+		return;
+	}
+
+	if (af9035->previous_field == af9035->field)
+		dev_dbg(&af9035->intf->dev, "%s: same field twice (%u)\n",
+			__func__, af9035->field);
+	af9035->previous_field = af9035->field;
+
+	buf->vb.field = af9035->field ? V4L2_FIELD_TOP : V4L2_FIELD_BOTTOM;
+	buf->vb.sequence = af9035->sequence;
+	if (af9035->field)
+		af9035->sequence++;
+	buf->vb.vb2_buf.timestamp = ktime_get_ns();
+	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, VBUF_SIZE);
+	vb2_buffer_done(&buf->vb.vb2_buf,
+			af9035->filling == buf && af9035->filling_ok ?
+			VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+	list_del(&buf->list);
+	af9035->filling = NULL;
+	get_buf_frame(af9035);
+}
+
 static void demux_one(struct af9035 *af9035,
 		      const struct af9035_packet *pkt)
 {
-	bool dump_video = false;
-	uint32_t val = be32_to_cpu(pkt->val);
+	u32 val = be32_to_cpu(pkt->val);
 	unsigned to_read = HEADER_SIZE(val);
 
-	if (HEADER_unk1(val)) {
-		//pr_cont(" U");
-	} else if (HEADER_SYNC(val)) {
-		af9035->ssize += to_read;
-		//pr_cont(" S");
-		if (atomic_read(&af9035->video_stream))
-			dump_video = true;
-		if (!af9035->synced) {
-			af9035->asize = 0;
-			af9035->ssize = 0;
-			af9035->vsize = 0;
-		}
-		af9035->synced = true;
-	} else if (HEADER_AUDIO(val)) {
-		//pr_cont(" A");
-		if (af9035->synced && atomic_read(&af9035->snd_stream))
+	switch (HEADER_TYPE(val)) {
+	case TYPE_VIDEO:
+		put_video(af9035, val, pkt->data, to_read);
+		break;
+	case TYPE_VBI:
+		/* the first VBI line after active video ends the field */
+		end_of_field(af9035);
+		break;
+	case TYPE_AUDIO:
+		if (atomic_read(&af9035->snd_stream))
 			write_audio(af9035, pkt->data, to_read);
-		af9035->asize += to_read;
-	} else if (to_read == 180) {
-		//pr_cont(" V");
-		if (af9035->synced && atomic_read(&af9035->video_stream) &&
-		    af9035->cur_frame && af9035->vsize + to_read <= VBUF_SIZE) {
-			if (af9035->filling != af9035->cur_buf) {
-				af9035->filling = af9035->cur_buf;
-				af9035->filling_from = af9035->vsize;
-			}
-			memcpy(af9035->cur_frame + af9035->vsize, pkt->data,
-					to_read);
-			af9035->last_tb = HEADER_TB(val);
-		}
-		af9035->vsize += to_read;
-	} else {
-		//pr_cont(" _");
-	}
-
-	/*pr_cont(" vsize=%6u asize=%8u", af9035->vsize, af9035->asize);
-	dump_data_limitedX("payl", af9035->packet_buf, to_read, 12);*/
-
-	if (dump_video && af9035->vsize) {
-		struct af9035_buf *buf = af9035->cur_buf;
-		//pr_cont("\n");
-		//dev_dbg(&af9035->intf->dev, " ");
-		if (af9035->synced && buf) {
-			int size = vb2_plane_size(&buf->vb.vb2_buf, 0);
-			/* the buffer got only the tail of the field */
-			bool partial = af9035->filling != buf ||
-				af9035->filling_from;
-			//pr_cont("dumping; ");
-
-			if (af9035->previous_tb == af9035->last_tb)
-				dev_dbg(&af9035->intf->dev, "%s: done buf=%p (TB=%u/prev=%u)\n",
-					__func__, buf, af9035->last_tb,
-					af9035->previous_tb);
-			af9035->previous_tb = af9035->last_tb;
-			buf->vb.field = af9035->last_tb ? V4L2_FIELD_TOP :
-				V4L2_FIELD_BOTTOM;
-			buf->vb.sequence = af9035->sequence;
-			if (af9035->last_tb)
-				af9035->sequence++;
-			buf->vb.vb2_buf.timestamp = ktime_get_ns();
-			vb2_set_plane_payload(&buf->vb.vb2_buf, 0, size);
-			vb2_buffer_done(&buf->vb.vb2_buf, partial ?
-					VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
-			list_del(&buf->list);
-			af9035->filling = NULL;
-			get_buf_frame(af9035);
-		} else if (af9035->synced && !buf) {
-			dev_dbg_ratelimited(&af9035->intf->dev,
-					    "%s: NO BUF, dropped frame\n",
-					    __func__);
-		}
-
-		//pr_cont("vsize=%u ssize=%u\n", af9035->vsize, af9035->ssize);
-		af9035->vsize = 0;
-		af9035->ssize = 0;
+		break;
+	case TYPE_ANC:
+	case TYPE_COUNTER:
+		break;
+	default:
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "%s: unknown packet type val=%.8x\n",
+				    __func__, val);
+		break;
 	}
 }
 
@@ -1205,29 +1233,18 @@ static unsigned demux_packet(struct af9035 *af9035,
 	}
 
 	if (pkt->FA != 0xfa) {
-		if (af9035->synced)
-			dev_dbg(&af9035->intf->dev, "BAD FA val=%.8x\n",
-				be32_to_cpu(pkt->val));
+		dev_dbg_ratelimited(&af9035->intf->dev, "BAD FA val=%.8x\n",
+				    be32_to_cpu(pkt->val));
 		return 4;
 	}
 
 	val = be32_to_cpu(pkt->val);
 	to_read = HEADER_SIZE(val);
 	if (to_read > PACKET_SIZE - sizeof(*pkt)) {
-		if (af9035->synced)
-			dev_dbg(&af9035->intf->dev, "BAD size val=%.8x\n", val);
+		dev_dbg_ratelimited(&af9035->intf->dev, "BAD size val=%.8x\n",
+				    val);
 		return 4;
 	}
-	/*pr_cont(" hdr=%.8x SEQ=%3u/%2x SY=%u %c%c%c%c%c len=%3u",
-		val,
-		HEADER_SEQ(val), HEADER_SEQ(val),
-		HEADER_SY(val),
-		HEADER_FLIP(val) ? 'F' : '_',
-		HEADER_REAL(val) ? 'R' : '_',
-		HEADER_AUDIO(val) ? 'A' : '_',
-		HEADER_SYNC(val) ? 'S' : '_',
-		HEADER_unk1(val) ? 'U' : '_',
-		to_read);*/
 
 	if (len < sizeof(*pkt) + to_read) {
 		copy_to_local(af9035, isoc_data, len);
@@ -1236,8 +1253,9 @@ static unsigned demux_packet(struct af9035 *af9035,
 	}
 
 	if (to_read) {
-		/* BUG in FW? */
-		if (to_read == 4 && pkt->data[0] == 0xfa) {
+		/* counter packet with the payload missing (FW bug) */
+		if (HEADER_TYPE(val) == TYPE_COUNTER && to_read == 4 &&
+		    pkt->data[0] == 0xfa) {
 			//pr_cont(" BAD -- retrying\n");
 			copy_to_local(af9035, pkt->data, 4);
 		} else
@@ -1469,12 +1487,9 @@ static int af9035_start(struct af9035 *af9035)
 	dev_dbg(&af9035->intf->dev, "%s\n", __func__);
 
 	af9035->packet_buf_ptr = 0;
-	af9035->synced = false;
 	af9035->sequence = 0;
-	af9035->vsize = 0;
+	af9035->vpkts = 0;
 	af9035->filling = NULL;
-	af9035->asize = 0;
-	af9035->ssize = 0;
 	af9035->off = 0;
 
 	if (af9035->intf == NULL) {
