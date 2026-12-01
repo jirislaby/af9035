@@ -967,7 +967,7 @@ static void af9035_video_free(struct af9035 *af9035)
  *  19:17  index of the packet within the line (0-7, 8 x 180 B = 1440 B)
  *     16  always 0
  *  15:11  line number, bits 4:0
- *     10  field
+ *     10  field (BT.656 F bit): 0 = field 1 (top), 1 = field 2 (bottom)
  *   9:8   payload size in 4-byte words, bits 5:4
  *   7:4   packet type (TYPE_*)
  *   3:0   line number, bits 8:5
@@ -1019,7 +1019,10 @@ enum {
 #define PKTS_PER_LINE		(LINE_BYTES / VIDEO_PKT_SIZE)
 #define FIELD_LINES		288
 
-/* active video is on lines 23-310 in field 0 and 24-311 in field 1 */
+/*
+ * Active video is on lines 23-310 in field 0 and 24-311 in field 1. That is
+ * the 625-line BT.656 numbering (field 2 being 336-623, counted from 313).
+ */
 static inline unsigned first_active_line(unsigned field)
 {
 	return 23 + field;
@@ -1137,7 +1140,7 @@ static void end_of_field(struct af9035 *af9035)
 			__func__, af9035->field);
 	af9035->previous_field = af9035->field;
 
-	buf->vb.field = af9035->field ? V4L2_FIELD_TOP : V4L2_FIELD_BOTTOM;
+	buf->vb.field = af9035->field ? V4L2_FIELD_BOTTOM : V4L2_FIELD_TOP;
 	buf->vb.sequence = af9035->sequence;
 	if (af9035->field)
 		af9035->sequence++;

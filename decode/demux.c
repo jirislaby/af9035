@@ -33,7 +33,7 @@
  *  19:17  index of the packet within the line (0-7, 8 x 180 B = 1440 B)
  *     16  always 0
  *  15:11  line number, bits 4:0
- *     10  field
+ *     10  field (BT.656 F bit): 0 = field 1 (top), 1 = field 2 (bottom)
  *   9:8   payload size in 4-byte words, bits 5:4
  *   7:4   packet type (TYPE_*)
  *   3:0   line number, bits 8:5
