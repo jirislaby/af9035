@@ -1909,6 +1909,21 @@ static int af9035_probe(struct usb_interface *intf,
 		 intf->cur_altsetting->desc.bAlternateSetting);
 
 	if (intf->cur_altsetting->desc.bAlternateSetting != 1) {
+		/*
+		 * The device cannot go back from altsetting 0 to 1 once it was
+		 * in 1 (e.g. after rmmod, the core switches to 0 on unbind):
+		 * the first command is then never answered. Like the vendor
+		 * driver, reset the device, so that it is in the same state as
+		 * after plugging it in, where the switch works.
+		 */
+		dev_dbg(&intf->dev, "resetting the device\n");
+		ret = usb_reset_device(interface_to_usbdev(intf));
+		if (ret) {
+			dev_err(&intf->dev, "%s: reset failed: %d\n", __func__,
+				ret);
+			return ret;
+		}
+
 		dev_dbg(&intf->dev, "switching to altset 1\n");
 		ret = usb_set_interface(interface_to_usbdev(intf),
 				intf->cur_altsetting->desc.bInterfaceNumber, 1);
