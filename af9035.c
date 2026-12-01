@@ -1923,7 +1923,7 @@ static const struct usb_device_id af9035_usb_ids[] = {
 MODULE_DEVICE_TABLE(usb, af9035_usb_ids);
 
 static struct usb_driver af9035_usb_driver = {
-	.name           = "AF9015",
+	.name           = KBUILD_MODNAME,
 	.probe          = af9035_probe,
 	.disconnect     = af9035_disconnect,
 	.id_table       = af9035_usb_ids
