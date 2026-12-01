@@ -1809,8 +1809,8 @@ static void af9035_disconnect(struct usb_interface *intf)
 	af9035_audio_free(af9035);
 	af9035_video_free(af9035);
 
-	af9035->intf = NULL;
 	usb_put_intf(af9035->intf);
+	af9035->intf = NULL;
 
 	af9035_dev_exit(af9035);
 	v4l2_device_put(&af9035->v4l2_dev);
