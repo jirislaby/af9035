@@ -14,7 +14,7 @@ struct af9035 {
 	uint8_t packet_buf[PACKET_SIZE];
 	uint8_t videobuf[720*576/2*2];
 
-	unsigned vsize, asize, ssize;
+	unsigned vpkts;
 	bool synced;
 
 	unsigned pkt;
