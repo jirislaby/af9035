@@ -80,6 +80,14 @@
 
 #define AUDIO_BUFFER		65536
 
+/* debugging: which register blobs (blob.h) to write */
+#define BLOB_INIT		BIT(0)
+#define BLOB_START1		BIT(1)
+#define BLOB_START2		BIT(2)
+static unsigned int blobs = BLOB_INIT | BLOB_START1 | BLOB_START2;
+module_param(blobs, uint, 0644);
+MODULE_PARM_DESC(blobs, "Register blobs to write (debugging): 1=init (probe), 2=start1, 4=start2 (default 7)");
+
 #define PACKET_SIZE		184
 /* one field (720x288) and one frame (720x576) of 16bit UYVY */
 #define FIELD_SIZE		(720 * 2 * 288)
@@ -1775,8 +1783,10 @@ static int af9035_start(struct af9035 *af9035)
 		goto err;
 	}
 
-	ret = af9035_write_blob(af9035, af9035_start_blob1,
-				ARRAY_SIZE(af9035_start_blob1));
+	ret = 0;
+	if (blobs & BLOB_START1)
+		ret = af9035_write_blob(af9035, af9035_start_blob1,
+					ARRAY_SIZE(af9035_start_blob1));
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 1st blob failed\n", __func__);
 		goto err;
@@ -1789,8 +1799,9 @@ static int af9035_start(struct af9035 *af9035)
 		goto err;
 	}
 
-	ret = af9035_write_blob(af9035, af9035_start_blob2,
-				ARRAY_SIZE(af9035_start_blob2));
+	if (blobs & BLOB_START2)
+		ret = af9035_write_blob(af9035, af9035_start_blob2,
+					ARRAY_SIZE(af9035_start_blob2));
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
@@ -2059,10 +2070,12 @@ static int af9035_frontend_init(struct af9035 *af9035)
 	if (ret < 0)
 		return ret;
 
-	ret = af9035_write_blob(af9035, af9035_init_blob,
-				ARRAY_SIZE(af9035_init_blob));
-	if (ret < 0)
-		return ret;
+	if (blobs & BLOB_INIT) {
+		ret = af9035_write_blob(af9035, af9035_init_blob,
+					ARRAY_SIZE(af9035_init_blob));
+		if (ret < 0)
+			return ret;
+	}
 
 	return af9035_sleep(af9035);
 }
