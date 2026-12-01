@@ -854,10 +854,8 @@ static int af9035_g_std(struct file *file, void *priv, v4l2_std_id *norm)
 
 static int af9035_s_std(struct file *file, void *priv, v4l2_std_id norm)
 {
-	if (norm == V4L2_STD_625_50)
-		return 0;
-
-	return -EINVAL;
+	/* the core already masked norm with tvnorms and rejected the rest */
+	return 0;
 }
 
 static int af9035_g_input(struct file *file, void *priv, unsigned int *i)
@@ -928,7 +926,7 @@ static int af9035_video_init(struct af9035 *af9035)
 	af9035->vdev.release = video_device_release_empty;
 	af9035->vdev.fops = &af9035_fops;
 	af9035->vdev.ioctl_ops = &af9035_ioctl_ops;
-	af9035->vdev.tvnorms = V4L2_STD_PAL_D;
+	af9035->vdev.tvnorms = V4L2_STD_625_50;
 	af9035->vdev.queue = &af9035->vb2q;
 	af9035->vdev.lock = &af9035->v4l2_lock;
 	af9035->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE |
