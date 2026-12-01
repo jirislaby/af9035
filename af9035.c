@@ -1165,10 +1165,20 @@ static unsigned demux_packet(struct af9035 *af9035,
 	if (af9035->packet_buf_ptr) {
 		bool done = true;
 		pkt = (void *)af9035->packet_buf;
+
+		/* the header itself was split, complete it first */
+		if (af9035->packet_buf_ptr < sizeof(*pkt)) {
+			to_read = min_t(unsigned, len,
+					sizeof(*pkt) - af9035->packet_buf_ptr);
+			copy_to_local(af9035, isoc_data, to_read);
+			return to_read;
+		}
+
 		to_read = HEADER_SIZE(be32_to_cpu(pkt->val));
-		if (to_read > PACKET_SIZE - 4) {
+		if (pkt->FA != 0xfa || to_read > PACKET_SIZE - sizeof(*pkt)) {
 			dev_dbg(&af9035->intf->dev, "BAD buf_ptr sz=%u val=%.8x\n",
 				to_read, be32_to_cpu(pkt->val));
+			/* drop it and parse the current data from scratch */
 			af9035->packet_buf_ptr = 0;
 			return 0;
 		}
@@ -1185,13 +1195,13 @@ static unsigned demux_packet(struct af9035 *af9035,
 			return to_read;
 
 		af9035->packet_buf_ptr = 0;
-	} else
+	} else {
 		pkt = (void *)isoc_data;
 
-	if (len < sizeof(*pkt)) {
-		copy_to_local(af9035, isoc_data, len);
-		WARN_ON(1);
-		return len;
+		if (len < sizeof(*pkt)) {
+			copy_to_local(af9035, isoc_data, len);
+			return len;
+		}
 	}
 
 	if (pkt->FA != 0xfa) {
@@ -1203,6 +1213,11 @@ static unsigned demux_packet(struct af9035 *af9035,
 
 	val = be32_to_cpu(pkt->val);
 	to_read = HEADER_SIZE(val);
+	if (to_read > PACKET_SIZE - sizeof(*pkt)) {
+		if (af9035->synced)
+			dev_dbg(&af9035->intf->dev, "BAD size val=%.8x\n", val);
+		return 4;
+	}
 	/*pr_cont(" hdr=%.8x SEQ=%3u/%2x SY=%u %c%c%c%c%c len=%3u",
 		val,
 		HEADER_SEQ(val), HEADER_SEQ(val),
