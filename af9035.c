@@ -80,8 +80,9 @@
 #define AUDIO_BUFFER		65536
 
 #define PACKET_SIZE		184
-/* half-size (interlacing) of 16bit (UYVY) 720x576 picture */
-#define VBUF_SIZE		(720*576*2/2)
+/* one field (720x288) and one frame (720x576) of 16bit UYVY */
+#define FIELD_SIZE		(720 * 2 * 288)
+#define FRAME_SIZE		(2 * FIELD_SIZE)
 
 static const u32 clock_lut_af9035[] = {
 	20480000, /*      FPGA */
@@ -120,6 +121,8 @@ struct af9035 {
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
 	struct vb2_queue vb2q;
+	/* V4L2_FIELD_INTERLACED (720x576) or V4L2_FIELD_ALTERNATE (720x288) */
+	enum v4l2_field field_mode;
 
 	atomic_t snd_stream;
 	struct work_struct snd_trigger;
@@ -664,16 +667,24 @@ static int af9035_read_config(struct af9035 *state)
 
 /* =========================== V4L =========================== */
 
+static unsigned af9035_image_size(enum v4l2_field field)
+{
+	return field == V4L2_FIELD_ALTERNATE ? FIELD_SIZE : FRAME_SIZE;
+}
+
 static int af9035_queue_setup(struct vb2_queue *vq,
 			     unsigned int *nbuffers,
 			     unsigned int *nplanes, unsigned int sizes[],
 			     struct device *alloc_devs[])
 {
+	struct af9035 *af9035 = vb2_get_drv_priv(vq);
+	unsigned size = af9035_image_size(af9035->field_mode);
+
 	if (*nplanes)
-		return sizes[0] < VBUF_SIZE ? -EINVAL : 0;
+		return sizes[0] < size ? -EINVAL : 0;
 
 	*nplanes = 1;
-	sizes[0] = VBUF_SIZE;
+	sizes[0] = size;
 
 	return 0;
 }
@@ -835,16 +846,53 @@ static int af9035_enum_fmt_vid_cap(struct file *file, void  *priv,
         return 0;
 }
 
-static int af9035_fmt_vid_cap(struct file *file, void *priv,
-			      struct v4l2_format *f)
+static void af9035_fill_fmt(struct v4l2_pix_format *pix,
+			    enum v4l2_field field)
 {
-	f->fmt.pix.width = 720;
-	f->fmt.pix.height = 576/2;
-	f->fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-	f->fmt.pix.field = V4L2_FIELD_ALTERNATE;
-	f->fmt.pix.bytesperline = 720 * 2;
-	f->fmt.pix.sizeimage = (f->fmt.pix.bytesperline * f->fmt.pix.height);
-	f->fmt.pix.colorspace = V4L2_COLORSPACE_DEFAULT;
+	pix->width = 720;
+	pix->height = field == V4L2_FIELD_ALTERNATE ? 576 / 2 : 576;
+	pix->pixelformat = V4L2_PIX_FMT_UYVY;
+	pix->field = field;
+	pix->bytesperline = 720 * 2;
+	pix->sizeimage = pix->bytesperline * pix->height;
+	pix->colorspace = V4L2_COLORSPACE_DEFAULT;
+}
+
+static int af9035_g_fmt_vid_cap(struct file *file, void *priv,
+				struct v4l2_format *f)
+{
+	struct af9035 *af9035 = video_drvdata(file);
+
+	af9035_fill_fmt(&f->fmt.pix, af9035->field_mode);
+
+	return 0;
+}
+
+static int af9035_try_fmt_vid_cap(struct file *file, void *priv,
+				  struct v4l2_format *f)
+{
+	struct v4l2_pix_format *pix = &f->fmt.pix;
+	bool alternate = pix->field == V4L2_FIELD_ALTERNATE ||
+		(pix->field == V4L2_FIELD_ANY && pix->height &&
+		 pix->height <= 576 / 2);
+
+	af9035_fill_fmt(pix, alternate ? V4L2_FIELD_ALTERNATE :
+			V4L2_FIELD_INTERLACED);
+
+	return 0;
+}
+
+static int af9035_s_fmt_vid_cap(struct file *file, void *priv,
+				struct v4l2_format *f)
+{
+	struct af9035 *af9035 = video_drvdata(file);
+
+	af9035_try_fmt_vid_cap(file, priv, f);
+
+	if (vb2_is_busy(&af9035->vb2q))
+		return f->fmt.pix.field == af9035->field_mode ? 0 : -EBUSY;
+
+	af9035->field_mode = f->fmt.pix.field;
 
 	return 0;
 }
@@ -877,9 +925,9 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_querycap = af9035_querycap,
 	.vidioc_enum_input = af9035_enum_input,
 	.vidioc_enum_fmt_vid_cap = af9035_enum_fmt_vid_cap,
-	.vidioc_g_fmt_vid_cap = af9035_fmt_vid_cap,
-	.vidioc_try_fmt_vid_cap = af9035_fmt_vid_cap,
-	.vidioc_s_fmt_vid_cap = af9035_fmt_vid_cap,
+	.vidioc_g_fmt_vid_cap = af9035_g_fmt_vid_cap,
+	.vidioc_try_fmt_vid_cap = af9035_try_fmt_vid_cap,
+	.vidioc_s_fmt_vid_cap = af9035_s_fmt_vid_cap,
 	.vidioc_g_std = af9035_g_std,
 	.vidioc_s_std = af9035_s_std,
 	.vidioc_g_input = af9035_g_input,
@@ -901,6 +949,7 @@ static int af9035_video_init(struct af9035 *af9035)
 	int ret;
 
 	atomic_set(&af9035->video_stream, 0);
+	af9035->field_mode = V4L2_FIELD_INTERLACED;
 
 	/* videobuf2 structure */
 	af9035->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1088,10 +1137,12 @@ static void write_audio(struct af9035 *chip, const uint8_t *data,
 static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 		      unsigned size)
 {
-	unsigned row = HEADER_LINE(val) - first_active_line(HEADER_FIELD(val));
+	unsigned field = HEADER_FIELD(val);
+	unsigned row = HEADER_LINE(val) - first_active_line(field);
 	unsigned idx = HEADER_PKT_IDX(val);
+	bool interlaced = af9035->field_mode != V4L2_FIELD_ALTERNATE;
 
-	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != VBUF_SIZE);
+	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != FIELD_SIZE);
 
 	if (size != VIDEO_PKT_SIZE || row >= FIELD_LINES ||
 	    idx >= PKTS_PER_LINE) {
@@ -1102,16 +1153,23 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 	}
 
 	af9035->vpkts++;
-	af9035->field = HEADER_FIELD(val);
+	af9035->field = field;
 
 	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame)
 		return;
 
-	/* a fresh buffer is fine only if it gets the field from the start */
+	/*
+	 * A fresh buffer is fine only if it gets the field (or the frame,
+	 * i.e. the top field when interlacing) from the start.
+	 */
 	if (af9035->filling != af9035->cur_buf) {
 		af9035->filling = af9035->cur_buf;
-		af9035->filling_ok = !row && !idx;
+		af9035->filling_ok = !row && !idx && (!interlaced || !field);
 	}
+
+	/* weave: the top field (0) goes to even lines, the bottom to odd */
+	if (interlaced)
+		row = row * 2 + field;
 
 	memcpy(af9035->cur_frame + row * LINE_BYTES + idx * VIDEO_PKT_SIZE,
 	       data, size);
@@ -1140,12 +1198,21 @@ static void end_of_field(struct af9035 *af9035)
 			__func__, af9035->field);
 	af9035->previous_field = af9035->field;
 
-	buf->vb.field = af9035->field ? V4L2_FIELD_BOTTOM : V4L2_FIELD_TOP;
+	if (af9035->field_mode == V4L2_FIELD_ALTERNATE) {
+		buf->vb.field = af9035->field ? V4L2_FIELD_BOTTOM :
+			V4L2_FIELD_TOP;
+	} else {
+		/* top field done, the bottom one goes to the same buffer */
+		if (!af9035->field)
+			return;
+		buf->vb.field = V4L2_FIELD_INTERLACED;
+	}
 	buf->vb.sequence = af9035->sequence;
 	if (af9035->field)
 		af9035->sequence++;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
-	vb2_set_plane_payload(&buf->vb.vb2_buf, 0, VBUF_SIZE);
+	vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
+			      af9035_image_size(af9035->field_mode));
 	vb2_buffer_done(&buf->vb.vb2_buf,
 			af9035->filling == buf && af9035->filling_ok ?
 			VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
