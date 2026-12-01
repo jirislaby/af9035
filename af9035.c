@@ -123,6 +123,7 @@ struct af9035 {
 
 	atomic_t snd_stream;
 	struct work_struct snd_trigger;
+	bool snd_running; /* audio holds an af9035_start() reference */
 	struct snd_card *snd;
 	struct snd_pcm_substream *snd_substream;
 	size_t snd_buffer_pos;
@@ -1293,14 +1294,18 @@ static int snd_af9035_prepare(struct snd_pcm_substream *substream)
 static void snd_af9035_trigger(struct work_struct *work)
 {
 	struct af9035 *chip = container_of(work, struct af9035, snd_trigger);
+	bool want = atomic_read(&chip->snd_stream);
 
-	if (!chip->snd)
+	if (!chip->snd || want == chip->snd_running)
 		return;
 
-	if (atomic_read(&chip->snd_stream))
-		af9035_start(chip);
-	else
+	if (want) {
+		if (!af9035_start(chip))
+			chip->snd_running = true;
+	} else {
 		af9035_stop(chip);
+		chip->snd_running = false;
+	}
 }
 
 static int snd_af9035_card_trigger(struct snd_pcm_substream *substream, int cmd)
