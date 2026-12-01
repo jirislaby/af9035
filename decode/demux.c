@@ -169,6 +169,8 @@ static void copy_to_local(struct af9035 *af9035, const uint8_t *isoc_data,
 	af9035->packet_buf_ptr += to_copy;
 }
 
+static void end_of_field(struct af9035 *af9035);
+
 static void put_video(struct af9035 *af9035, uint32_t val,
 		      const uint8_t *data, unsigned size)
 {
@@ -180,6 +182,13 @@ static void put_video(struct af9035 *af9035, uint32_t val,
 		pr_cont(" BAD video pkt (%.8x)", val);
 		return;
 	}
+
+	/* the VBI in between was lost (it is only ~1.2 ms long) */
+	if (af9035->vpkts && af9035->field != HEADER_FIELD(val)) {
+		pr_cont(" field changed");
+		end_of_field(af9035);
+	}
+	af9035->field = HEADER_FIELD(val);
 
 	af9035->vpkts++;
 	if (af9035->synced && video_fd >= 0)
@@ -331,7 +340,7 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 	if (to_read) {
 		/* counter packet with the payload missing (FW bug) */
 		if (HEADER_TYPE(val) == TYPE_COUNTER && to_read == 4 &&
-		    pkt->data[0] == 0xfa) {
+		    header_ok(be32_to_cpu(*(const uint32_t *)pkt->data))) {
 			pr_cont(" BAD -- retrying\n");
 			copy_to_local(af9035, pkt->data, 4);
 		} else
