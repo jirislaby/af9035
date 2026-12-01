@@ -10,6 +10,8 @@ else
 		-c:a libopus -b:a 128k)
 fi
 
+# Audio comes in bursts (one per field), so the ALSA timestamps jitter and go
+# backwards at times. Derive them from the sample count instead (asetpts).
 ffmpeg \
     -f v4l2 -timestamps mono2abs \
       -input_format uyvy422 -video_size 720x576 -i /dev/video0 \
@@ -17,5 +19,6 @@ ffmpeg \
       -i hw:CARD=af9035 \
     -t 20 \
     -vf setfield=tff,bwdif -aspect 4:3 \
+    -af 'asetpts=STARTPTS+N/SR/TB' \
     "${codecs[@]}" \
     zaznam.mkv
