@@ -664,11 +664,9 @@ static int af9035_queue_setup(struct vb2_queue *vq,
 			     unsigned int *nplanes, unsigned int sizes[],
 			     struct device *alloc_devs[])
 {
-	/* check for V4L2_FIELD_ALTERNATE */
-	if (vb2_fileio_is_active(vq))
-		return -EINVAL;
+	if (*nplanes)
+		return sizes[0] < VBUF_SIZE ? -EINVAL : 0;
 
-	*nbuffers = 2;
 	*nplanes = 1;
 	sizes[0] = VBUF_SIZE;
 
@@ -788,7 +786,6 @@ static const struct v4l2_file_operations af9035_fops = {
 	.mmap = vb2_fop_mmap,
 	.open = v4l2_fh_open,
 	.release = vb2_fop_release,
-	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
 };
 
@@ -900,13 +897,15 @@ static int af9035_video_init(struct af9035 *af9035)
 
 	/* videobuf2 structure */
 	af9035->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	af9035->vb2q.io_modes = VB2_MMAP | VB2_USERPTR | VB2_READ;
+	af9035->vb2q.io_modes = VB2_MMAP | VB2_USERPTR;
 	af9035->vb2q.drv_priv = af9035;
 	af9035->vb2q.buf_struct_size = sizeof(struct af9035_buf);
 	af9035->vb2q.ops = &af9035_vb2_ops;
 	af9035->vb2q.mem_ops = &vb2_vmalloc_memops;
 	af9035->vb2q.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	af9035->vb2q.lock = &af9035->vb2q_lock;
+	/* 50 fields per second, give userspace some slack */
+	af9035->vb2q.min_reqbufs_allocation = 4;
 	ret = vb2_queue_init(&af9035->vb2q);
 	if (ret < 0) {
 		dev_err(&intf->dev, "Could not initialize videobuf2 queue\n");
@@ -929,8 +928,7 @@ static int af9035_video_init(struct af9035 *af9035)
 	af9035->vdev.tvnorms = V4L2_STD_625_50;
 	af9035->vdev.queue = &af9035->vb2q;
 	af9035->vdev.lock = &af9035->v4l2_lock;
-	af9035->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE |
-		V4L2_CAP_STREAMING;
+	af9035->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
 	video_set_drvdata(&af9035->vdev, af9035);
 	ret = video_register_device(&af9035->vdev, VFL_TYPE_VIDEO, -1);
 	if (ret < 0) {
