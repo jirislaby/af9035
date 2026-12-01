@@ -15,7 +15,7 @@ struct af9035 {
 	uint8_t videobuf[720*576/2*2];
 
 	unsigned vpkts;
-	bool synced;
+	bool synced, resync;
 
 	unsigned pkt;
 	off_t off;
@@ -29,5 +29,6 @@ void dump_data_limited(const char *prefix, const uint8_t *data, unsigned len,
 		       unsigned limit);
 
 void demux(struct af9035 *af9035, const uint8_t *isoc_data, uint32_t len);
+void demux_lost(struct af9035 *af9035);
 
 #endif

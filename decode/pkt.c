@@ -96,6 +96,8 @@ static const struct {
 };
 
 static int dump_isoc = -1, dump_fw = -1;
+/* simulate data loss: drop every n-th isoc frame, reported or silently */
+static unsigned lose_every, lose_silently;
 static bool hex_data;
 unsigned verbosity;
 int video_fd = -1, audio_fd = -1;
@@ -353,10 +355,21 @@ static void handle_isoc(struct af9035 *af9035, const struct usb_pkt *pkt,
 			       isoc->len);
 			eol_needed = true;
 		}
+		if (isoc->stat == 0 && isoc->len && lose_every) {
+			static unsigned frames;
+
+			if (!(++frames % lose_every)) {
+				if (!lose_silently)
+					demux_lost(af9035);
+				continue;
+			}
+		}
 		if (isoc->stat == 0) {
 			handle_single_isoc(af9035, isoc_data + isoc->off,
 					   isoc->len);
 			eol_needed = verbosity > 0 && verbosity < 2;
+		} else {
+			demux_lost(af9035);
 		}
 		if (eol_needed)
 			puts("");
@@ -417,7 +430,7 @@ int main(int argc, char **argv)
 
 	int o;
 
-	while ((o = getopt(argc, argv, "adfsSvVx")) != -1) {
+	while ((o = getopt(argc, argv, "adfl:L:sSvVx")) != -1) {
 		switch (o) {
 		case 'a':
 			audio_fd = open("audio.raw", O_WRONLY | O_CREAT |
@@ -434,6 +447,12 @@ int main(int argc, char **argv)
 				       O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (dump_fw < 0)
 				err(1, "open(fw.raw)");
+			break;
+		case 'L':
+			lose_silently = true;
+			/* fallthrough */
+		case 'l':
+			lose_every = atoi(optarg);
 			break;
 		case 's':
 			verbosity = 1;

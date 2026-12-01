@@ -99,6 +99,68 @@ static const char type_char[16] = {
 	[TYPE_ANC] = 'U',
 };
 
+/*
+ * Is it a sane header? Used to find the packet boundaries again after data
+ * were lost: 0xfa alone appears in the payload too often.
+ */
+static bool header_ok(uint32_t val)
+{
+	unsigned size = HEADER_SIZE(val);
+
+	if (HEADER_FA(val) != 0xfa || (val & (1U << 16)))
+		return false;
+
+	switch (HEADER_TYPE(val)) {
+	case TYPE_VIDEO:
+	case TYPE_VBI:
+		return size == VIDEO_PKT_SIZE &&
+			HEADER_PKT_IDX(val) < PKTS_PER_LINE &&
+			HEADER_LINE(val) < 2 * FIELD_LINES;
+	case TYPE_AUDIO:
+		return size && size <= VIDEO_PKT_SIZE;
+	case TYPE_ANC:
+		return size == 12;
+	case TYPE_COUNTER:
+		return size == 4;
+	}
+
+	return false;
+}
+
+/*
+ * Find a header to resync to: a sane one (but not a counter, its payload may
+ * be missing) followed by another 0xfa. Returns the offset to skip to, or len
+ * if nothing was found. Clears ->resync when found.
+ */
+static unsigned resync_scan(struct af9035 *af9035, const uint8_t *data,
+			    unsigned len)
+{
+	for (unsigned off = 0; off + 4 <= len; off++) {
+		uint32_t val;
+		unsigned next;
+
+		if (data[off] != 0xfa)
+			continue;
+
+		val = be32_to_cpu(*(const uint32_t *)&data[off]);
+		next = off + 4 + HEADER_SIZE(val);
+		if (!header_ok(val) || HEADER_TYPE(val) == TYPE_COUNTER ||
+		    next >= len || data[next] != 0xfa)
+			continue;
+
+		af9035->resync = false;
+		return off;
+	}
+
+	return len;
+}
+
+void demux_lost(struct af9035 *af9035)
+{
+	af9035->packet_buf_ptr = 0;
+	af9035->resync = true;
+}
+
 static void copy_to_local(struct af9035 *af9035, const uint8_t *isoc_data,
 			  unsigned to_copy)
 {
@@ -197,11 +259,11 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 		}
 
 		to_read = HEADER_SIZE(be32_to_cpu(pkt->val));
-		if (pkt->FA != 0xfa || to_read > PACKET_SIZE - sizeof(*pkt)) {
+		if (!header_ok(be32_to_cpu(pkt->val))) {
 			pr_cont(" BAD buf_ptr sz=%u val=%.8x\n",
 				to_read, be32_to_cpu(pkt->val));
-			/* drop it and parse the current data from scratch */
-			af9035->packet_buf_ptr = 0;
+			/* drop it and resync on the current data */
+			demux_lost(af9035);
 			return 0;
 		}
 
@@ -216,8 +278,29 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 		if (!done)
 			return to_read;
 
+		/*
+		 * The packet spans isoc frames. If data were lost in between,
+		 * the rest is from elsewhere and no header follows. Drop it.
+		 * (Not for counters: their payload may be missing, see below.)
+		 */
+		if (HEADER_TYPE(be32_to_cpu(pkt->val)) != TYPE_COUNTER &&
+		    to_read < len && isoc_data[to_read] != 0xfa) {
+			pr_cont(" SPLICED, dropping\n");
+			demux_lost(af9035);
+			return to_read;
+		}
+
 		af9035->packet_buf_ptr = 0;
 	} else {
+		if (af9035->resync) {
+			unsigned skip = resync_scan(af9035, isoc_data, len);
+
+			if (skip) {
+				pr_cont(" RESYNC skip=%u\n", skip);
+				return skip;
+			}
+		}
+
 		pkt = (void *)isoc_data;
 
 		if (len < sizeof(*pkt)) {
@@ -226,16 +309,14 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 		}
 	}
 
-	if (pkt->FA != 0xfa) {
-		pr_cont(" BAD(%.8x)\n", be32_to_cpu(pkt->val));
-		return 4;
-	}
-
 	val = be32_to_cpu(pkt->val);
 	to_read = HEADER_SIZE(val);
-	if (to_read > PACKET_SIZE - sizeof(*pkt)) {
-		pr_cont(" BAD size(%.8x)\n", val);
-		return 4;
+	if (!header_ok(val)) {
+		/* data were lost, find the packet boundaries again */
+		pr_cont(" BAD(%.8x)\n", val);
+		demux_lost(af9035);
+		/* (buffered headers were checked already, so this is fresh) */
+		return 0;
 	}
 	pr_cont(" hdr=%.8x %c F=%u line=%3u idx=%u len=%3u",
 		val, type_char[HEADER_TYPE(val)] ?: '?', HEADER_FIELD(val),
