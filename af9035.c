@@ -1749,9 +1749,11 @@ static int af9035_dev_init(struct af9035 *af9035)
 
 	ret = af9035_frontend_init(af9035);
 	if (ret < 0)
-		goto err;
+		goto err_stream;
 
 	return 0;
+err_stream:
+	af9035_stream_free(af9035);
 err:
 	return ret;
 }
@@ -1815,6 +1817,12 @@ static int af9035_probe(struct usb_interface *intf,
 	return 0;
 err_video:
 	af9035_video_free(af9035);
+	af9035_dev_exit(af9035);
+	usb_put_intf(af9035->intf);
+	af9035->intf = NULL;
+	/* v4l2_dev is registered, af9035_release() frees af9035 */
+	v4l2_device_put(&af9035->v4l2_dev);
+	return ret;
 err_dev:
 	af9035_dev_exit(af9035);
 err_free:
