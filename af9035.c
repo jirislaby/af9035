@@ -1094,7 +1094,7 @@ static void demux_one(struct af9035 *af9035,
 	} else if (to_read == 180) {
 		//pr_cont(" V");
 		if (af9035->synced && atomic_read(&af9035->video_stream) &&
-		    af9035->cur_frame && af9035->vsize + to_read < VBUF_SIZE) {
+		    af9035->cur_frame && af9035->vsize + to_read <= VBUF_SIZE) {
 			memcpy(af9035->cur_frame + af9035->vsize, pkt->data,
 					to_read);
 			af9035->last_tb = HEADER_TB(val);

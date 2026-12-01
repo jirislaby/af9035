@@ -115,7 +115,7 @@ static void demux_one(struct af9035 *af9035,
 	} else if (to_read == 180) {
 		pr_cont(" V");
 		if (af9035->synced && video_fd >= 0 &&
-		    af9035->vsize + (size_t)to_read < sizeof(af9035->videobuf))
+		    af9035->vsize + (size_t)to_read <= sizeof(af9035->videobuf))
 			memcpy(&af9035->videobuf[af9035->vsize],
 			       pkt->data, to_read);
 		af9035->vsize += to_read;
