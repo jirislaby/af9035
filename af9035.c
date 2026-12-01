@@ -1301,8 +1301,7 @@ static int snd_af9035_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct af9035 *chip = snd_pcm_substream_chip(substream);
 
-	if (atomic_read(&chip->snd_stream))
-		atomic_set(&chip->snd_stream, 0);
+	atomic_set(&chip->snd_stream, 0);
 
 	return 0;
 }
