@@ -1262,8 +1262,14 @@ static void missing_video(struct af9035 *af9035, unsigned from, unsigned to)
 	if (from >= to)
 		return;
 
-	if (af9035->stats_armed)
+	if (af9035->stats_armed) {
 		af9035->stats.missing += to - from;
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "missing video packets: field %u, line %u idx %u - line %u idx %u\n",
+				    field, from / PKTS_PER_LINE, from % PKTS_PER_LINE,
+				    (to - 1) / PKTS_PER_LINE,
+				    (to - 1) % PKTS_PER_LINE);
+	}
 
 	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame ||
 	    af9035->filling != af9035->cur_buf)
@@ -1882,14 +1888,15 @@ static void af9035_lost(struct af9035 *af9035, int status)
 	unsigned long flags;
 
 	spin_lock_irqsave(&af9035->buflock, flags);
-	if (af9035->stats_armed)
-		af9035->stats.lost_frames++;
 	demux_lost(af9035);
+	/* before the stream really starts, all frames fail */
+	if (af9035->stats_armed) {
+		af9035->stats.lost_frames++;
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "lost isoc frame (status %d), %u so far\n",
+				    status, af9035->stats.lost_frames);
+	}
 	spin_unlock_irqrestore(&af9035->buflock, flags);
-
-	dev_dbg_ratelimited(&af9035->intf->dev,
-			    "lost isoc frame (status %d), %u so far\n",
-			    status, af9035->stats.lost_frames);
 }
 
 static void af9035_urb_complete(struct urb *urb)
