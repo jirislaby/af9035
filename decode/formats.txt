@@ -8,4 +8,4 @@ ffmpeg -f s16le -ar 48000  -ac 2 -c:a pcm_s16le -i audio.raw -y audio.wav
 
 ffmpeg -c rawvideo -f rawvideo -s:v 720x288 -pix_fmt uyvy422 -r 50 -i video.raw \
 	-f s16le -ar 48000 -ac 2 -c:a pcm_s16le -i audio.raw \
-	-r 25 -c:v mpeg2video -qscale:v 2 -vf scale=720:576 -c:a mp3 -y video.mkv
+	-c:v libx264 -preset ultrafast -vf 'tinterlace=mode=merge' -c:a libmp3lame -y video.mkv
