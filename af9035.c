@@ -945,7 +945,6 @@ err:
 
 static void af9035_video_free(struct af9035 *af9035)
 {
-	af9035_stop(af9035);
 	vb2_video_unregister_device(&af9035->vdev);
 	v4l2_device_disconnect(&af9035->v4l2_dev);
 
@@ -1463,11 +1462,15 @@ err:
 static void af9035_stop(struct af9035 *af9035)
 {
 	mutex_lock(&af9035->start_lock);
-	if (af9035->intf && !--af9035->running) {
+	if (WARN_ON_ONCE(!af9035->running))
+		goto unlock;
+
+	if (!--af9035->running && af9035->intf) {
 		dev_dbg(&af9035->intf->dev, "%s\n", __func__);
 		af9035_sleep(af9035);
 		af9035_kill_urbs(af9035);
 	}
+unlock:
 	mutex_unlock(&af9035->start_lock);
 }
 
