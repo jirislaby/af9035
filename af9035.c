@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <linux/usb.h>
 
 #include <media/v4l2-device.h>
@@ -150,6 +151,9 @@ struct af9035 {
 
 	unsigned packet_buf_ptr;
 	u8 packet_buf[PACKET_SIZE];
+	/* data were lost, looking for the packet boundaries again */
+	bool resync;
+	unsigned lost_frames, resync_skipped;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -1073,6 +1077,72 @@ static inline unsigned first_active_line(unsigned field)
 	return 23 + field;
 }
 
+/*
+ * Is it a sane header? Used to find the packet boundaries again after data
+ * were lost: 0xfa alone appears in the payload too often.
+ */
+static bool header_ok(u32 val)
+{
+	unsigned size = HEADER_SIZE(val);
+
+	if (HEADER_FA(val) != 0xfa || (val & BIT(16)))
+		return false;
+
+	switch (HEADER_TYPE(val)) {
+	case TYPE_VIDEO:
+	case TYPE_VBI:
+		return size == VIDEO_PKT_SIZE &&
+			HEADER_PKT_IDX(val) < PKTS_PER_LINE &&
+			HEADER_LINE(val) < 2 * FIELD_LINES;
+	case TYPE_AUDIO:
+		return size && size <= VIDEO_PKT_SIZE;
+	case TYPE_ANC:
+		return size == 12;
+	case TYPE_COUNTER:
+		return size == 4;
+	}
+
+	return false;
+}
+
+/*
+ * Find a header to resync to: a sane one (but not a counter, its payload may
+ * be missing) followed by another 0xfa. Returns the offset to skip to, or len
+ * if nothing was found. Clears ->resync when found.
+ */
+static unsigned resync_scan(struct af9035 *af9035, const u8 *data,
+			    unsigned len)
+{
+	for (unsigned off = 0; off + 4 <= len; off++) {
+		unsigned next;
+		u32 val;
+
+		if (data[off] != 0xfa)
+			continue;
+
+		val = get_unaligned_be32(&data[off]);
+		next = off + 4 + HEADER_SIZE(val);
+		if (!header_ok(val) || HEADER_TYPE(val) == TYPE_COUNTER ||
+		    next >= len || data[next] != 0xfa)
+			continue;
+
+		af9035->resync = false;
+		return off;
+	}
+
+	return len;
+}
+
+/* data were lost: drop the partial packet and find the boundaries again */
+static void demux_lost(struct af9035 *af9035)
+{
+	af9035->packet_buf_ptr = 0;
+	if (!af9035->resync) {
+		af9035->resync = true;
+		af9035->resync_skipped = 0;
+	}
+}
+
 static void copy_to_local(struct af9035 *af9035, const uint8_t *isoc_data,
 			  unsigned to_copy)
 {
@@ -1269,11 +1339,12 @@ static unsigned demux_packet(struct af9035 *af9035,
 		}
 
 		to_read = HEADER_SIZE(be32_to_cpu(pkt->val));
-		if (pkt->FA != 0xfa || to_read > PACKET_SIZE - sizeof(*pkt)) {
-			dev_dbg(&af9035->intf->dev, "BAD buf_ptr sz=%u val=%.8x\n",
-				to_read, be32_to_cpu(pkt->val));
-			/* drop it and parse the current data from scratch */
-			af9035->packet_buf_ptr = 0;
+		if (!header_ok(be32_to_cpu(pkt->val))) {
+			dev_dbg_ratelimited(&af9035->intf->dev,
+					    "BAD buffered header val=%.8x\n",
+					    be32_to_cpu(pkt->val));
+			/* drop it and resync on the current data */
+			demux_lost(af9035);
 			return 0;
 		}
 
@@ -1288,8 +1359,34 @@ static unsigned demux_packet(struct af9035 *af9035,
 		if (!done)
 			return to_read;
 
+		/*
+		 * The packet spans isoc frames. If data were lost in between,
+		 * the rest is from elsewhere and no header follows. Drop it.
+		 * (Not for counters: their payload may be missing, see below.)
+		 */
+		if (HEADER_TYPE(be32_to_cpu(pkt->val)) != TYPE_COUNTER &&
+		    to_read < len && isoc_data[to_read] != 0xfa) {
+			dev_dbg_ratelimited(&af9035->intf->dev,
+					    "spliced packet val=%.8x dropped\n",
+					    be32_to_cpu(pkt->val));
+			demux_lost(af9035);
+			return to_read;
+		}
+
 		af9035->packet_buf_ptr = 0;
 	} else {
+		if (af9035->resync) {
+			unsigned skip = resync_scan(af9035, isoc_data, len);
+
+			af9035->resync_skipped += skip;
+			if (!af9035->resync)
+				dev_dbg_ratelimited(&af9035->intf->dev,
+						    "resynced, skipped %u bytes\n",
+						    af9035->resync_skipped);
+			if (skip)
+				return skip;
+		}
+
 		pkt = (void *)isoc_data;
 
 		if (len < sizeof(*pkt)) {
@@ -1298,18 +1395,15 @@ static unsigned demux_packet(struct af9035 *af9035,
 		}
 	}
 
-	if (pkt->FA != 0xfa) {
-		dev_dbg_ratelimited(&af9035->intf->dev, "BAD FA val=%.8x\n",
-				    be32_to_cpu(pkt->val));
-		return 4;
-	}
-
 	val = be32_to_cpu(pkt->val);
 	to_read = HEADER_SIZE(val);
-	if (to_read > PACKET_SIZE - sizeof(*pkt)) {
-		dev_dbg_ratelimited(&af9035->intf->dev, "BAD size val=%.8x\n",
+	if (!header_ok(val)) {
+		/* data were lost, find the packet boundaries again */
+		dev_dbg_ratelimited(&af9035->intf->dev, "BAD header val=%.8x\n",
 				    val);
-		return 4;
+		demux_lost(af9035);
+		/* (buffered headers were checked already, so this is fresh) */
+		return 0;
 	}
 
 	if (len < sizeof(*pkt) + to_read) {
@@ -1553,6 +1647,10 @@ static int af9035_start(struct af9035 *af9035)
 	dev_dbg(&af9035->intf->dev, "%s\n", __func__);
 
 	af9035->packet_buf_ptr = 0;
+	/* the stream may start in the middle of a packet */
+	af9035->resync = true;
+	af9035->resync_skipped = 0;
+	af9035->lost_frames = 0;
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
@@ -1640,6 +1738,20 @@ static void af9035_complete(struct af9035 *af9035, const u8 *data, unsigned len)
         spin_unlock_irqrestore(&af9035->buflock, flags);
 }
 
+static void af9035_lost(struct af9035 *af9035, int status)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&af9035->buflock, flags);
+	af9035->lost_frames++;
+	demux_lost(af9035);
+	spin_unlock_irqrestore(&af9035->buflock, flags);
+
+	dev_dbg_ratelimited(&af9035->intf->dev,
+			    "lost isoc frame (status %d), %u so far\n",
+			    status, af9035->lost_frames);
+}
+
 static void af9035_urb_complete(struct urb *urb)
 {
         struct af9035 *af9035 = urb->context;
@@ -1678,11 +1790,8 @@ static void af9035_urb_complete(struct urb *urb)
 				i, urb->iso_frame_desc[i].status,
 				urb->iso_frame_desc[i].actual_length);*/
 			if (urb->iso_frame_desc[i].status != 0)
-				/*dev_dbg(&af9035->intf->dev,
-					"%s: iso frame descriptor %u has an error=%d\n",
-					__func__, i,
-					urb->iso_frame_desc[i].status);*/
-				;
+				af9035_lost(af9035,
+					    urb->iso_frame_desc[i].status);
 			else if (urb->iso_frame_desc[i].actual_length > 0)
 				af9035_complete(af9035,
 						b + urb->iso_frame_desc[i].offset,
