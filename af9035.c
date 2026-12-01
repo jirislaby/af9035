@@ -149,6 +149,9 @@ struct af9035 {
 	u8 packet_buf[PACKET_SIZE];
 	bool synced, last_tb, previous_tb;
 	unsigned sequence, vsize, asize, ssize;
+	/* buffer being filled and the field offset its filling started at */
+	struct af9035_buf *filling;
+	unsigned filling_from;
 	off_t off;
 };
 
@@ -1093,6 +1096,10 @@ static void demux_one(struct af9035 *af9035,
 		//pr_cont(" V");
 		if (af9035->synced && atomic_read(&af9035->video_stream) &&
 		    af9035->cur_frame && af9035->vsize + to_read <= VBUF_SIZE) {
+			if (af9035->filling != af9035->cur_buf) {
+				af9035->filling = af9035->cur_buf;
+				af9035->filling_from = af9035->vsize;
+			}
 			memcpy(af9035->cur_frame + af9035->vsize, pkt->data,
 					to_read);
 			af9035->last_tb = HEADER_TB(val);
@@ -1111,6 +1118,9 @@ static void demux_one(struct af9035 *af9035,
 		//dev_dbg(&af9035->intf->dev, " ");
 		if (af9035->synced && buf) {
 			int size = vb2_plane_size(&buf->vb.vb2_buf, 0);
+			/* the buffer got only the tail of the field */
+			bool partial = af9035->filling != buf ||
+				af9035->filling_from;
 			//pr_cont("dumping; ");
 
 			if (af9035->previous_tb == af9035->last_tb)
@@ -1125,8 +1135,10 @@ static void demux_one(struct af9035 *af9035,
 				af9035->sequence++;
 			buf->vb.vb2_buf.timestamp = ktime_get_ns();
 			vb2_set_plane_payload(&buf->vb.vb2_buf, 0, size);
-			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+			vb2_buffer_done(&buf->vb.vb2_buf, partial ?
+					VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 			list_del(&buf->list);
+			af9035->filling = NULL;
 			get_buf_frame(af9035);
 		} else if (af9035->synced && !buf) {
 			dev_dbg_ratelimited(&af9035->intf->dev,
@@ -1446,6 +1458,7 @@ static int af9035_start(struct af9035 *af9035)
 	af9035->synced = false;
 	af9035->sequence = 0;
 	af9035->vsize = 0;
+	af9035->filling = NULL;
 	af9035->asize = 0;
 	af9035->ssize = 0;
 	af9035->off = 0;
