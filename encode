@@ -1,8 +1,12 @@
 #!/usr/bin/bash
 
+SRC=/dev/video2
+
+if false; then
+	codecs=(-c:v ffv1 -c:a flac)
 # x264 is much faster; fall back to SVT-AV1 where x264 is not available
-if ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw libx264; then
-	codecs=(-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p
+elif ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw libx264; then
+	codecs=(-c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p
 		-c:a aac -b:a 192k)
 else
 	codecs=(-c:v libsvtav1 -preset 8 -crf 32 -pix_fmt yuv420p
@@ -14,11 +18,10 @@ fi
 # backwards at times. Derive them from the sample count instead (asetpts).
 ffmpeg \
     -f v4l2 -timestamps mono2abs \
-      -input_format uyvy422 -video_size 720x576 -i /dev/video0 \
-    -f alsa -sample_rate 48000 -ch_layout stereo \
-      -i hw:CARD=af9035 \
+      -input_format uyvy422 -video_size 720x576 -i "$SRC" \
+    -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=af9035 \
     -t 20 \
-    -vf setfield=tff,bwdif -aspect 4:3 \
+    -vf setfield=tff,bwdif=send_frame -aspect 4:3 \
     -af 'asetpts=STARTPTS+N/SR/TB' \
     "${codecs[@]}" \
-    zaznam.mkv
+    -y zaznam.mkv
