@@ -153,7 +153,15 @@ struct af9035 {
 	u8 packet_buf[PACKET_SIZE];
 	/* data were lost, looking for the packet boundaries again */
 	bool resync;
-	unsigned lost_frames, resync_skipped, garbled;
+	unsigned resync_skipped;
+	/* expected position (row * PKTS_PER_LINE + index) of next video packet */
+	unsigned next_pos;
+	/* the first field after start is partial, do not count it */
+	bool stats_armed;
+	struct {
+		unsigned fields, error_bufs, no_buf, missing, lost_frames,
+			 resyncs, spliced, garbled, bad_hdr, bad_video;
+	} stats;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -1157,6 +1165,8 @@ static void demux_lost(struct af9035 *af9035)
 	if (!af9035->resync) {
 		af9035->resync = true;
 		af9035->resync_skipped = 0;
+		if (af9035->stats_armed)
+			af9035->stats.resyncs++;
 	}
 }
 
@@ -1219,6 +1229,45 @@ static void write_audio(struct af9035 *chip, const uint8_t *data,
 
 static void end_of_field(struct af9035 *af9035);
 
+/* offset of the packet at @pos (row * PKTS_PER_LINE + index) in the buffer */
+static unsigned video_offset(struct af9035 *af9035, unsigned field,
+			     unsigned pos)
+{
+	unsigned row = pos / PKTS_PER_LINE, idx = pos % PKTS_PER_LINE;
+
+	/* weave: the top field (0) goes to even lines, the bottom to odd */
+	if (af9035->field_mode != V4L2_FIELD_ALTERNATE)
+		row = row * 2 + field;
+
+	return row * LINE_BYTES + idx * VIDEO_PKT_SIZE;
+}
+
+/*
+ * Packets in [from, to) of the current field are missing (lost, or never
+ * sent). Count them and hide them by copying the same part of the line above,
+ * so that neither stale data nor zeroes (green) show up.
+ */
+static void missing_video(struct af9035 *af9035, unsigned from, unsigned to)
+{
+	unsigned field = af9035->field;
+
+	if (from >= to)
+		return;
+
+	if (af9035->stats_armed)
+		af9035->stats.missing += to - from;
+
+	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame ||
+	    af9035->filling != af9035->cur_buf)
+		return;
+
+	for (unsigned pos = max(from, PKTS_PER_LINE); pos < to; pos++)
+		memcpy(af9035->cur_frame + video_offset(af9035, field, pos),
+		       af9035->cur_frame +
+		       video_offset(af9035, field, pos - PKTS_PER_LINE),
+		       VIDEO_PKT_SIZE);
+}
+
 static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 		      unsigned size)
 {
@@ -1231,6 +1280,8 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 
 	if (size != VIDEO_PKT_SIZE || row >= FIELD_LINES ||
 	    idx >= PKTS_PER_LINE) {
+		if (af9035->stats_armed)
+			af9035->stats.bad_video++;
 		dev_dbg_ratelimited(&af9035->intf->dev,
 				    "%s: bad video packet val=%.8x\n",
 				    __func__, val);
@@ -1244,26 +1295,29 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 		end_of_field(af9035);
 	}
 
+	if (!af9035->vpkts)
+		af9035->next_pos = 0;
 	af9035->vpkts++;
 	af9035->field = field;
 
-	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame)
-		return;
-
-	/*
-	 * A fresh buffer is fine only if it gets the field (or the frame,
-	 * i.e. the top field when interlacing) from the start.
-	 */
-	if (af9035->filling != af9035->cur_buf) {
+	if (atomic_read(&af9035->video_stream) && af9035->cur_frame &&
+	    af9035->filling != af9035->cur_buf) {
+		/*
+		 * A fresh buffer is fine only if it gets the field (or the
+		 * frame, i.e. the top field when interlacing) from the start.
+		 */
 		af9035->filling = af9035->cur_buf;
 		af9035->filling_ok = !row && !idx && (!interlaced || !field);
 	}
 
-	/* weave: the top field (0) goes to even lines, the bottom to odd */
-	if (interlaced)
-		row = row * 2 + field;
+	missing_video(af9035, af9035->next_pos, row * PKTS_PER_LINE + idx);
+	af9035->next_pos = max(af9035->next_pos, row * PKTS_PER_LINE + idx + 1);
 
-	memcpy(af9035->cur_frame + row * LINE_BYTES + idx * VIDEO_PKT_SIZE,
+	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame)
+		return;
+
+	memcpy(af9035->cur_frame +
+	       video_offset(af9035, field, row * PKTS_PER_LINE + idx),
 	       data, size);
 }
 
@@ -1274,12 +1328,16 @@ static void end_of_field(struct af9035 *af9035)
 	if (!af9035->vpkts)
 		return;
 
+	/* the tail of the field is missing */
+	missing_video(af9035, af9035->next_pos, FIELD_LINES * PKTS_PER_LINE);
 	af9035->vpkts = 0;
+	af9035->stats_armed = true;
 
 	if (!atomic_read(&af9035->video_stream))
 		return;
 
 	if (!buf) {
+		af9035->stats.no_buf++;
 		dev_dbg_ratelimited(&af9035->intf->dev,
 				    "%s: NO BUF, dropped field\n", __func__);
 		return;
@@ -1305,9 +1363,13 @@ static void end_of_field(struct af9035 *af9035)
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
 			      af9035_image_size(af9035->field_mode));
-	vb2_buffer_done(&buf->vb.vb2_buf,
-			af9035->filling == buf && af9035->filling_ok ?
-			VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+	af9035->stats.fields++;
+	if (af9035->filling == buf && af9035->filling_ok) {
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	} else {
+		af9035->stats.error_bufs++;
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
 	list_del(&buf->list);
 	af9035->filling = NULL;
 	get_buf_frame(af9035);
@@ -1366,6 +1428,8 @@ static unsigned demux_packet(struct af9035 *af9035,
 
 		to_read = HEADER_SIZE(be32_to_cpu(pkt->val));
 		if (!header_ok(be32_to_cpu(pkt->val))) {
+			if (af9035->stats_armed)
+				af9035->stats.bad_hdr++;
 			dev_dbg_ratelimited(&af9035->intf->dev,
 					    "BAD buffered header val=%.8x\n",
 					    be32_to_cpu(pkt->val));
@@ -1402,13 +1466,16 @@ static unsigned demux_packet(struct af9035 *af9035,
 			if (next + 4 <= len &&
 			    header_is_second_next(be32_to_cpu(pkt->val),
 				get_unaligned_be32(&isoc_data[next]))) {
-				af9035->garbled++;
+				if (af9035->stats_armed)
+					af9035->stats.garbled++;
 				dev_dbg_ratelimited(&af9035->intf->dev,
 						    "garbled header after val=%.8x skipped, %u so far\n",
 						    be32_to_cpu(pkt->val),
-						    af9035->garbled);
+						    af9035->stats.garbled);
 				garbled = PACKET_SIZE;
 			} else {
+				if (af9035->stats_armed)
+					af9035->stats.spliced++;
 				dev_dbg_ratelimited(&af9035->intf->dev,
 						    "spliced packet val=%.8x dropped\n",
 						    be32_to_cpu(pkt->val));
@@ -1443,6 +1510,8 @@ static unsigned demux_packet(struct af9035 *af9035,
 	to_read = HEADER_SIZE(val);
 	if (!header_ok(val)) {
 		/* data were lost, find the packet boundaries again */
+		if (af9035->stats_armed)
+			af9035->stats.bad_hdr++;
 		dev_dbg_ratelimited(&af9035->intf->dev, "BAD header val=%.8x\n",
 				    val);
 		demux_lost(af9035);
@@ -1694,8 +1763,8 @@ static int af9035_start(struct af9035 *af9035)
 	/* the stream may start in the middle of a packet */
 	af9035->resync = true;
 	af9035->resync_skipped = 0;
-	af9035->lost_frames = 0;
-	af9035->garbled = 0;
+	af9035->stats_armed = false;
+	memset(&af9035->stats, 0, sizeof(af9035->stats));
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
@@ -1738,6 +1807,19 @@ err:
 	return ret;
 }
 
+static void af9035_print_stats(struct af9035 *af9035)
+{
+	typeof(af9035->stats) *st = &af9035->stats;
+
+	dev_info(&af9035->intf->dev,
+		 "buffers: %u done, %u with errors, %u fields without a buffer\n",
+		 st->fields, st->error_bufs, st->no_buf);
+	dev_info(&af9035->intf->dev,
+		 "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
+		 st->missing, st->lost_frames, st->resyncs, st->spliced,
+		 st->garbled, st->bad_hdr, st->bad_video);
+}
+
 static void af9035_stop(struct af9035 *af9035)
 {
 	mutex_lock(&af9035->start_lock);
@@ -1748,6 +1830,7 @@ static void af9035_stop(struct af9035 *af9035)
 		dev_dbg(&af9035->intf->dev, "%s\n", __func__);
 		af9035_sleep(af9035);
 		af9035_kill_urbs(af9035);
+		af9035_print_stats(af9035);
 	}
 unlock:
 	mutex_unlock(&af9035->start_lock);
@@ -1788,13 +1871,14 @@ static void af9035_lost(struct af9035 *af9035, int status)
 	unsigned long flags;
 
 	spin_lock_irqsave(&af9035->buflock, flags);
-	af9035->lost_frames++;
+	if (af9035->stats_armed)
+		af9035->stats.lost_frames++;
 	demux_lost(af9035);
 	spin_unlock_irqrestore(&af9035->buflock, flags);
 
 	dev_dbg_ratelimited(&af9035->intf->dev,
 			    "lost isoc frame (status %d), %u so far\n",
-			    status, af9035->lost_frames);
+			    status, af9035->stats.lost_frames);
 }
 
 static void af9035_urb_complete(struct urb *urb)
