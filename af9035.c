@@ -88,10 +88,10 @@ static unsigned int blobs = BLOB_INIT | BLOB_START1 | BLOB_START2;
 module_param(blobs, uint, 0644);
 MODULE_PARM_DESC(blobs, "Register blobs to write (debugging): 1=init (probe), 2=start1, 4=start2 (default 7)");
 
-#define PACKET_SIZE		184
+#define AF_PACKET_SIZE		184
 /* one field (720x288) and one frame (720x576) of 16bit UYVY */
-#define FIELD_SIZE		(720 * 2 * 288)
-#define FRAME_SIZE		(2 * FIELD_SIZE)
+#define AF_FIELD_SIZE		(720 * 2 * 288)
+#define AF_FRAME_SIZE		(2 * AF_FIELD_SIZE)
 
 static const u32 clock_lut_af9035[] = {
 	20480000, /*      FPGA */
@@ -158,7 +158,7 @@ struct af9035 {
 	struct af9035_buf *cur_buf;
 
 	unsigned packet_buf_ptr;
-	u8 packet_buf[PACKET_SIZE];
+	u8 packet_buf[AF_PACKET_SIZE];
 	/* data were lost, looking for the packet boundaries again */
 	bool resync;
 	unsigned resync_skipped;
@@ -689,7 +689,7 @@ static int af9035_read_config(struct af9035 *state)
 
 static unsigned af9035_image_size(enum v4l2_field field)
 {
-	return field == V4L2_FIELD_ALTERNATE ? FIELD_SIZE : FRAME_SIZE;
+	return field == V4L2_FIELD_ALTERNATE ? AF_FIELD_SIZE : AF_FRAME_SIZE;
 }
 
 static int af9035_queue_setup(struct vb2_queue *vq,
@@ -1284,7 +1284,7 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 	unsigned idx = HEADER_PKT_IDX(val);
 	bool interlaced = af9035->field_mode != V4L2_FIELD_ALTERNATE;
 
-	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != FIELD_SIZE);
+	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != AF_FIELD_SIZE);
 
 	if (size != VIDEO_PKT_SIZE || row >= FIELD_LINES ||
 	    idx >= PKTS_PER_LINE) {
@@ -1469,7 +1469,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 		 */
 		if (HEADER_TYPE(be32_to_cpu(pkt->val)) != TYPE_COUNTER &&
 		    to_read < len && isoc_data[to_read] != 0xfa) {
-			unsigned next = to_read + PACKET_SIZE;
+			unsigned next = to_read + AF_PACKET_SIZE;
 
 			if (next + 4 <= len &&
 			    header_is_second_next(be32_to_cpu(pkt->val),
@@ -1480,7 +1480,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 						    "garbled header after val=%.8x skipped, %u so far\n",
 						    be32_to_cpu(pkt->val),
 						    af9035->stats.garbled);
-				garbled = PACKET_SIZE;
+				garbled = AF_PACKET_SIZE;
 			} else {
 				if (af9035->stats_armed)
 					af9035->stats.spliced++;
