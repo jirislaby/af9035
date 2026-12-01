@@ -1200,6 +1200,8 @@ static void write_audio(struct af9035 *chip, const uint8_t *data,
 	snd_pcm_stream_unlock_irqrestore(substream, flags);
 }
 
+static void end_of_field(struct af9035 *af9035);
+
 static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 		      unsigned size)
 {
@@ -1216,6 +1218,13 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 				    "%s: bad video packet val=%.8x\n",
 				    __func__, val);
 		return;
+	}
+
+	/* the VBI in between was lost (it is only ~1.2 ms long) */
+	if (af9035->vpkts && af9035->field != field) {
+		dev_dbg_ratelimited(&af9035->intf->dev,
+				    "%s: field changed without VBI\n", __func__);
+		end_of_field(af9035);
 	}
 
 	af9035->vpkts++;
@@ -1415,7 +1424,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 	if (to_read) {
 		/* counter packet with the payload missing (FW bug) */
 		if (HEADER_TYPE(val) == TYPE_COUNTER && to_read == 4 &&
-		    pkt->data[0] == 0xfa) {
+		    header_ok(get_unaligned_be32(pkt->data))) {
 			//pr_cont(" BAD -- retrying\n");
 			copy_to_local(af9035, pkt->data, 4);
 		} else
