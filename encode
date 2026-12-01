@@ -1,5 +1,15 @@
 #!/usr/bin/bash
 
+# x264 is much faster; fall back to SVT-AV1 where x264 is not available
+if ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw libx264; then
+	codecs=(-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p
+		-c:a aac -b:a 192k)
+else
+	codecs=(-c:v libsvtav1 -preset 8 -crf 32 -pix_fmt yuv420p
+		-svtav1-params pred-struct=1:lookahead=0
+		-c:a libopus -b:a 128k)
+fi
+
 ffmpeg \
     -f v4l2 -timestamps mono2abs \
       -input_format uyvy422 -video_size 720x576 -i /dev/video0 \
@@ -7,8 +17,5 @@ ffmpeg \
       -i hw:CARD=af9035 \
     -t 20 \
     -vf setfield=tff,bwdif -aspect 4:3 \
-    -c:v libsvtav1 -preset 8 -crf 32 -pix_fmt yuv420p \
-      -svtav1-params pred-struct=1:lookahead=0 \
-    -c:a libopus -b:a 128k \
+    "${codecs[@]}" \
     zaznam.mkv
-
