@@ -810,6 +810,9 @@ static int af9035_enum_input(struct file *file, void *priv,
 {
         struct af9035 *dev = video_drvdata(file);
 
+	if (i->index > 0)
+		return -EINVAL;
+
 	strscpy(i->name, "Composite", sizeof(i->name));
         i->type = V4L2_INPUT_TYPE_CAMERA;
         i->std = dev->vdev.tvnorms;
