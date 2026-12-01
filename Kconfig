@@ -1,6 +1,6 @@
 config VIDEO_AF9035
 	tristate "AF9035 video capture support"
-	depends on VIDEO_DEV && SND
+	depends on USB && VIDEO_DEV && SND
 	select SND_PCM
 	select VIDEOBUF2_VMALLOC
 
