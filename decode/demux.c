@@ -155,6 +155,23 @@ static unsigned resync_scan(struct af9035 *af9035, const uint8_t *data,
 	return len;
 }
 
+/*
+ * Is @next the header expected two packets after @val? I.e. the same type
+ * (video or VBI) and field, and the packet position (line * 8 + index)
+ * increased by two.
+ */
+static bool header_is_second_next(uint32_t val, uint32_t next)
+{
+	unsigned type = HEADER_TYPE(val);
+
+	if ((type != TYPE_VIDEO && type != TYPE_VBI) || !header_ok(next) ||
+	    HEADER_TYPE(next) != type || HEADER_FIELD(next) != HEADER_FIELD(val))
+		return false;
+
+	return HEADER_LINE(next) * PKTS_PER_LINE + HEADER_PKT_IDX(next) ==
+		HEADER_LINE(val) * PKTS_PER_LINE + HEADER_PKT_IDX(val) + 2;
+}
+
 void demux_lost(struct af9035 *af9035)
 {
 	af9035->packet_buf_ptr = 0;
@@ -249,7 +266,7 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 			     uint32_t len)
 {
 	const struct af9035_packet *pkt;
-	unsigned to_read, had_in_buf = af9035->packet_buf_ptr;
+	unsigned to_read, had_in_buf = af9035->packet_buf_ptr, garbled = 0;
 	uint32_t val;
 
 	dev_dbg(&af9035->intf->dev, " off=%8zx len=%4u buf_ptr=%3u",
@@ -291,12 +308,26 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 		 * The packet spans isoc frames. If data were lost in between,
 		 * the rest is from elsewhere and no header follows. Drop it.
 		 * (Not for counters: their payload may be missing, see below.)
+		 *
+		 * But seen in a VM: the header of the following packet is
+		 * garbled, while the stream is intact otherwise. Then the
+		 * packet after that is where expected. Keep this packet and
+		 * skip only the garbled one.
 		 */
 		if (HEADER_TYPE(be32_to_cpu(pkt->val)) != TYPE_COUNTER &&
 		    to_read < len && isoc_data[to_read] != 0xfa) {
-			pr_cont(" SPLICED, dropping\n");
-			demux_lost(af9035);
-			return to_read;
+			unsigned next = to_read + PACKET_SIZE;
+
+			if (next + 4 <= len &&
+			    header_is_second_next(be32_to_cpu(pkt->val),
+				be32_to_cpu(*(const uint32_t *)&isoc_data[next]))) {
+				pr_cont(" GARBLED next header, skipping it");
+				garbled = PACKET_SIZE;
+			} else {
+				pr_cont(" SPLICED, dropping\n");
+				demux_lost(af9035);
+				return to_read;
+			}
 		}
 
 		af9035->packet_buf_ptr = 0;
@@ -350,7 +381,7 @@ static unsigned demux_packet(struct af9035 *af9035, const uint8_t *isoc_data,
 	pr_cont(" sub=%3u advancing=%3zu\n", had_in_buf,
 		sizeof(*pkt) + to_read - had_in_buf);
 
-	return sizeof(*pkt) + to_read - had_in_buf;
+	return sizeof(*pkt) + to_read - had_in_buf + garbled;
 }
 
 void demux(struct af9035 *af9035, const uint8_t *isoc_data, uint32_t len)
