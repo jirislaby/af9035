@@ -1347,6 +1347,13 @@ static const struct snd_pcm_ops snd_af9035_pcm_ops = {
 	.pointer = snd_af9035_pointer,
 };
 
+static void af9035_snd_private_free(struct snd_card *card)
+{
+	struct af9035 *af9035 = card->private_data;
+
+	v4l2_device_put(&af9035->v4l2_dev);
+}
+
 static int af9035_audio_init(struct af9035 *af9035)
 {
 	struct usb_device *udev = interface_to_usbdev(af9035->intf);
@@ -1361,6 +1368,11 @@ static int af9035_audio_init(struct af9035 *af9035)
 			   THIS_MODULE, 0, &card);
         if (ret < 0)
                 return ret;
+
+	/* the card can outlive the video device, so hold a reference */
+	v4l2_device_get(&af9035->v4l2_dev);
+	card->private_data = af9035;
+	card->private_free = af9035_snd_private_free;
 
 	strscpy(card->driver, "af9035", sizeof(card->driver));
 	strscpy(card->shortname, "af9035", sizeof(card->shortname));
@@ -1399,10 +1411,22 @@ err:
 
 static void af9035_audio_free(struct af9035 *af9035)
 {
-	if (af9035->snd && af9035->intf) {
-		snd_card_free_when_closed(af9035->snd);
-		af9035->snd = NULL;
+	struct snd_card *card = af9035->snd;
+
+	if (!card)
+		return;
+
+	/* stops running streams, so no new trigger works can be queued */
+	snd_card_disconnect(card);
+	flush_work(&af9035->snd_trigger);
+
+	if (af9035->snd_running) {
+		af9035_stop(af9035);
+		af9035->snd_running = false;
 	}
+
+	af9035->snd = NULL;
+	snd_card_free_when_closed(card);
 }
 
 /* =========================== DEV =========================== */
