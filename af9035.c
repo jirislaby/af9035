@@ -770,8 +770,6 @@ static const struct vb2_ops af9035_vb2_ops = {
 	.buf_queue = af9035_buf_queue,
 	.start_streaming = af9035_start_streaming,
 	.stop_streaming = af9035_stop_streaming,
-	.wait_prepare = vb2_ops_wait_prepare,
-	.wait_finish = vb2_ops_wait_finish,
 };
 
 static void af9035_release(struct v4l2_device *v4l2_dev)
