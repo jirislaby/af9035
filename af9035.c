@@ -728,8 +728,6 @@ static void af9035_kill_urbs(struct af9035 *af9035)
         for (unsigned i = 0; i < STREAM_BUFS; i++) {
 		if (!af9035->urbs_submitted[i])
 			continue;
-                dev_dbg(&af9035->intf->dev, "%s: kill urb=%2d/%p\n", __func__,
-			i, af9035->urbs[i]);
                 usb_kill_urb(af9035->urbs[i]);
 		af9035->urbs_submitted[i] = false;
         }
@@ -740,8 +738,6 @@ static int af9035_submit_urbs(struct af9035 *af9035)
 	int ret;
 
         for (unsigned i = 0; i < STREAM_BUFS; i++) {
-                dev_dbg(&af9035->intf->dev, "%s: submit urb=%2d/%p\n", __func__,
-			i, af9035->urbs[i]);
                 ret = usb_submit_urb(af9035->urbs[i], GFP_KERNEL);
                 if (ret) {
                         dev_err(&af9035->intf->dev,
