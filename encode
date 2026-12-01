@@ -8,6 +8,7 @@ ffmpeg \
     -t 20 \
     -vf setfield=tff,bwdif -aspect 4:3 \
     -c:v libsvtav1 -preset 8 -crf 32 -pix_fmt yuv420p \
+      -svtav1-params pred-struct=1:lookahead=0 \
     -c:a libopus -b:a 128k \
     zaznam.mkv
 
