@@ -1283,7 +1283,7 @@ static const struct snd_pcm_hardware snd_af9035_digital_hw = {
 	.period_bytes_max = 13516,
 	.periods_min = 2,
 	.periods_max = 98,
-	.buffer_bytes_max = 62720 * 8, /* value in usbaudio.c */
+	.buffer_bytes_max = AUDIO_BUFFER,
 };
 
 static int snd_af9035_pcm_open(struct snd_pcm_substream *substream)
