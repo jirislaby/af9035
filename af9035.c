@@ -153,7 +153,7 @@ struct af9035 {
 	u8 packet_buf[PACKET_SIZE];
 	/* data were lost, looking for the packet boundaries again */
 	bool resync;
-	unsigned lost_frames, resync_skipped;
+	unsigned lost_frames, resync_skipped, garbled;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -1133,6 +1133,23 @@ static unsigned resync_scan(struct af9035 *af9035, const u8 *data,
 	return len;
 }
 
+/*
+ * Is @next the header expected two packets after @val? I.e. the same type
+ * (video or VBI) and field, and the packet position (line * 8 + index)
+ * increased by two.
+ */
+static bool header_is_second_next(u32 val, u32 next)
+{
+	unsigned type = HEADER_TYPE(val);
+
+	if ((type != TYPE_VIDEO && type != TYPE_VBI) || !header_ok(next) ||
+	    HEADER_TYPE(next) != type || HEADER_FIELD(next) != HEADER_FIELD(val))
+		return false;
+
+	return HEADER_LINE(next) * PKTS_PER_LINE + HEADER_PKT_IDX(next) ==
+		HEADER_LINE(val) * PKTS_PER_LINE + HEADER_PKT_IDX(val) + 2;
+}
+
 /* data were lost: drop the partial packet and find the boundaries again */
 static void demux_lost(struct af9035 *af9035)
 {
@@ -1329,7 +1346,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 			     const uint8_t *isoc_data, uint32_t len)
 {
 	const struct af9035_packet *pkt;
-	unsigned to_read, had_in_buf = af9035->packet_buf_ptr;
+	unsigned to_read, had_in_buf = af9035->packet_buf_ptr, garbled = 0;
 	uint32_t val;
 
 	/*dev_dbg(&af9035->intf->dev, " off=%8zx len=%4u buf_ptr=%3u",
@@ -1372,14 +1389,32 @@ static unsigned demux_packet(struct af9035 *af9035,
 		 * The packet spans isoc frames. If data were lost in between,
 		 * the rest is from elsewhere and no header follows. Drop it.
 		 * (Not for counters: their payload may be missing, see below.)
+		 *
+		 * But seen in a VM: the header of the following packet is
+		 * garbled, while the stream is intact otherwise. Then the
+		 * packet after that is where expected. Keep this packet and
+		 * skip only the garbled one.
 		 */
 		if (HEADER_TYPE(be32_to_cpu(pkt->val)) != TYPE_COUNTER &&
 		    to_read < len && isoc_data[to_read] != 0xfa) {
-			dev_dbg_ratelimited(&af9035->intf->dev,
-					    "spliced packet val=%.8x dropped\n",
-					    be32_to_cpu(pkt->val));
-			demux_lost(af9035);
-			return to_read;
+			unsigned next = to_read + PACKET_SIZE;
+
+			if (next + 4 <= len &&
+			    header_is_second_next(be32_to_cpu(pkt->val),
+				get_unaligned_be32(&isoc_data[next]))) {
+				af9035->garbled++;
+				dev_dbg_ratelimited(&af9035->intf->dev,
+						    "garbled header after val=%.8x skipped, %u so far\n",
+						    be32_to_cpu(pkt->val),
+						    af9035->garbled);
+				garbled = PACKET_SIZE;
+			} else {
+				dev_dbg_ratelimited(&af9035->intf->dev,
+						    "spliced packet val=%.8x dropped\n",
+						    be32_to_cpu(pkt->val));
+				demux_lost(af9035);
+				return to_read;
+			}
 		}
 
 		af9035->packet_buf_ptr = 0;
@@ -1434,7 +1469,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 	/*pr_cont(" sub=%3u advancing=%3zu\n", had_in_buf,
 		sizeof(*pkt) + to_read - had_in_buf);*/
 
-	return sizeof(*pkt) + to_read - had_in_buf;
+	return sizeof(*pkt) + to_read - had_in_buf + garbled;
 }
 
 static bool af9035_output_to_frame(struct af9035 *af9035,
@@ -1660,6 +1695,7 @@ static int af9035_start(struct af9035 *af9035)
 	af9035->resync = true;
 	af9035->resync_skipped = 0;
 	af9035->lost_frames = 0;
+	af9035->garbled = 0;
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
