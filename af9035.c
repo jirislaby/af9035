@@ -945,15 +945,9 @@ err:
 
 static void af9035_video_free(struct af9035 *af9035)
 {
-	mutex_lock(&af9035->vb2q_lock);
-	mutex_lock(&af9035->v4l2_lock);
-
 	af9035_stop(af9035);
 	vb2_video_unregister_device(&af9035->vdev);
 	v4l2_device_disconnect(&af9035->v4l2_dev);
-
-	mutex_unlock(&af9035->v4l2_lock);
-	mutex_unlock(&af9035->vb2q_lock);
 
 	v4l2_device_put(&af9035->v4l2_dev);
 }
