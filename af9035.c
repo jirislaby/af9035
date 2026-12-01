@@ -650,7 +650,7 @@ static int af9035_read_config(struct af9035 *state)
 	tmp = (tmp >> 0) & 0x0f;
 
 	if (tmp >= ARRAY_SIZE(clock_lut_af9035)) {
-		dev_err(&intf->dev, "invalid clock offset: %u\n", tmp16);
+		dev_err(&intf->dev, "invalid clock offset: %u\n", tmp);
 		return -EINVAL;
 	}
 
