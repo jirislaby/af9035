@@ -7,7 +7,7 @@ ffmpeg \
       -i hw:CARD=af9035 \
     -t 20 \
     -vf setfield=tff,bwdif -aspect 4:3 \
-    -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
-    -c:a aac -b:a 192k \
+    -c:v libsvtav1 -preset 8 -crf 32 -pix_fmt yuv420p \
+    -c:a libopus -b:a 128k \
     zaznam.mkv
 
