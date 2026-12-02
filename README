@@ -1,1 +1,4 @@
-A driver for Lidl's USB Video Grabber.
+A driver for Lidl's USB Video Grabber (USB ID 1d19:6105).
+
+Chips: Afatech AF9035B-N2 (USB bridge, with its own firmware af9035.fw) and
+Micronas AVF 4910B A1 (analog video decoder, on I2C bus 1, address 0x41).

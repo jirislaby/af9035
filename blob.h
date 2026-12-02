@@ -17,7 +17,10 @@ struct af9035_blob {
  * The register sequences below are a reduced replay of what the vendor driver
  * does. Some of their entries were found to be unnecessary by trying.
  *
- * Note that the video decoder (I2C 1:0x41) keeps its registers across USB
+ * The video decoder is a Micronas AVF 4910B A1 at I2C 1:0x41 (16-bit register
+ * addresses, 16-bit values). The bridge is an AF9035B-N2.
+ *
+ * Note that the video decoder keeps its registers across USB
  * resets: only unplugging the device resets it.
  */
 
