@@ -21,7 +21,7 @@ ffmpeg \
       -input_format uyvy422 -video_size 720x576 -i "$SRC" \
     -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=af9035 \
     -t 20 \
-    -vf setfield=tff,bwdif=send_frame -aspect 4:3 \
+    -vf setfield=tff,bwdif=send_frame,crop=720:560:0:0 -aspect 4:3 \
     -af 'asetpts=STARTPTS+N/SR/TB' \
     "${codecs[@]}" \
     -y zaznam.mkv
