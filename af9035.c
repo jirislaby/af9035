@@ -80,20 +80,6 @@
 
 #define AUDIO_BUFFER		65536
 
-/* debugging: which register blobs (blob.h) to write */
-#define BLOB_INIT		BIT(0)
-#define BLOB_START1		BIT(1)
-#define BLOB_START2		BIT(2)
-static unsigned int blobs = BLOB_INIT | BLOB_START1 | BLOB_START2;
-module_param(blobs, uint, 0644);
-MODULE_PARM_DESC(blobs, "Register blobs to write (debugging): 1=init (probe), 2=start1, 4=start2 (default 7)");
-
-/* debugging: write only the listed entries of the start blobs, e.g. "0-9,12" */
-static char start1_ranges[128], start2_ranges[128];
-module_param_string(start1, start1_ranges, sizeof(start1_ranges), 0644);
-module_param_string(start2, start2_ranges, sizeof(start2_ranges), 0644);
-MODULE_PARM_DESC(start1, "start1 blob entries to write, e.g. 0-9,12 (inclusive); empty = all (debugging)");
-MODULE_PARM_DESC(start2, "start2 blob entries to write, e.g. 0-9,12 (inclusive); empty = all (debugging)");
 
 #define AF_PACKET_SIZE		184
 /* one field (720x288) and one frame (720x576) of 16bit UYVY */
@@ -450,47 +436,6 @@ static int af9035_write_blob(struct af9035 *af9035,
 				return ret;
 			}
 		}
-	}
-
-	return 0;
-}
-
-/*
- * Write the entries of @blob listed in @ranges ("a-b,c,...", inclusive), or
- * all of them if @ranges is empty.
- */
-static int af9035_write_blob_ranges(struct af9035 *af9035,
-				    const struct af9035_blob *blob,
-				    unsigned size, const char *ranges)
-{
-	char buf[128], *p = buf, *tok;
-	int ret;
-
-	strscpy(buf, ranges, sizeof(buf));
-	if (!*strim(buf))
-		return af9035_write_blob(af9035, blob, size);
-
-	while ((tok = strsep(&p, ","))) {
-		unsigned a, b;
-
-		tok = strim(tok);
-		if (!*tok)
-			continue;
-		if (sscanf(tok, "%u-%u", &a, &b) != 2) {
-			if (kstrtouint(tok, 10, &a))
-				return -EINVAL;
-			b = a;
-		}
-		if (b >= size)
-			b = size - 1;
-		if (a > b)
-			continue;
-
-		dev_dbg(&af9035->intf->dev, "%s: entries %u-%u of %u\n",
-			__func__, a, b, size);
-		ret = af9035_write_blob(af9035, blob + a, b - a + 1);
-		if (ret)
-			return ret;
 	}
 
 	return 0;
@@ -1837,11 +1782,11 @@ static int af9035_start(struct af9035 *af9035)
 		goto err;
 	}
 
-	ret = 0;
-	if (blobs & BLOB_START1)
-		ret = af9035_write_blob_ranges(af9035, af9035_start_blob1,
-					       ARRAY_SIZE(af9035_start_blob1),
-					       start1_ranges);
+	ret = af9035_write_blob(af9035, af9035_start_decoder,
+				ARRAY_SIZE(af9035_start_decoder));
+	if (!ret)
+		ret = af9035_write_blob(af9035, af9035_start_frame,
+					ARRAY_SIZE(af9035_start_frame));
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 1st blob failed\n", __func__);
 		goto err;
@@ -1854,10 +1799,11 @@ static int af9035_start(struct af9035 *af9035)
 		goto err;
 	}
 
-	if (blobs & BLOB_START2)
-		ret = af9035_write_blob_ranges(af9035, af9035_start_blob2,
-					       ARRAY_SIZE(af9035_start_blob2),
-					       start2_ranges);
+	ret = af9035_write_blob(af9035, af9035_start_decoder2,
+				ARRAY_SIZE(af9035_start_decoder2));
+	if (!ret)
+		ret = af9035_write_blob(af9035, af9035_start_stream,
+					ARRAY_SIZE(af9035_start_stream));
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
@@ -2126,13 +2072,6 @@ static int af9035_frontend_init(struct af9035 *af9035)
 	ret = af9035_wr_reg(af9035, 0xf641, 0x26);
 	if (ret < 0)
 		return ret;
-
-	if (blobs & BLOB_INIT) {
-		ret = af9035_write_blob(af9035, af9035_init_blob,
-					ARRAY_SIZE(af9035_init_blob));
-		if (ret < 0)
-			return ret;
-	}
 
 	return af9035_sleep(af9035);
 }
