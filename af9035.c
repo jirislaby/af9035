@@ -937,7 +937,11 @@ static void af9035_fill_fmt(struct v4l2_pix_format *pix,
 	pix->field = field;
 	pix->bytesperline = 720 * 2;
 	pix->sizeimage = pix->bytesperline * pix->height;
-	pix->colorspace = V4L2_COLORSPACE_DEFAULT;
+	/* analog SDTV digitized according to BT.601 */
+	pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	pix->xfer_func = V4L2_XFER_FUNC_709;
 }
 
 static int af9035_g_fmt_vid_cap(struct file *file, void *priv,
