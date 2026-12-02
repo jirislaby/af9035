@@ -1,6 +1,8 @@
 #ifndef BLOB_H
 #define BLOB_H
 
+#include <linux/types.h>
+
 struct af9035_blob {
 	union {
 		u32 reg;
