@@ -30,7 +30,7 @@ struct af9035_blob {
 static const struct af9035_blob af9035_start_decoder[] = {
 	/* Bridge prep & decoder initial power-up / clock setup */
 	{ .reg = 0x00d91b, 0, 1, { 0x00 } }, /* UNK(00d91b) - likely decoder HW reset GPIO */
-	{ .bus = 0x01, .addr = 0x41, 1, 2, { 0x01, 0x06 } }, /* I2C probe / chip ID read at 0x0106 */
+	/* (the driver reads the decoder ID, 0x0106, here) */
 	{ .reg = 0x00f103, 0, 1, { 0x07 } }, /* I2Cm13_CLK_SPD - fast I2C clock (~400 kHz) */
 	{ .bus = 0x01, .addr = 0x41, 1, 4, { 0x04, 0x00, 0x00, 0x7e } }, /* Digital output control: disable BT.656 output during setup */
 	{ .bus = 0x01, .addr = 0x41, 1, 4, { 0x06, 0x00, 0x13, 0x13 } }, /* Audio ADC / PGA gain (Left/Right channels) */

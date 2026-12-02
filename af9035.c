@@ -368,6 +368,48 @@ static int af9035_wr_i2c(struct af9035 *state, u8 mbox, u8 bus, u8 addr,
 	return af9035_ctrl_msg(state, &req);
 }
 
+static int af9035_rd_i2c(struct af9035 *state, u8 bus, u8 addr, u8 *val,
+			 int len)
+{
+	u8 buf[] = { len, bus, addr << 1 };
+	struct usb_req req = { CMD_GENERIC_I2C_RD, 0, sizeof(buf), buf, len, val };
+
+	return af9035_ctrl_msg(state, &req);
+}
+
+/* the Micronas AVF 4910B video decoder: 16-bit registers with 16-bit values */
+#define AVF_BUS			0x01
+#define AVF_ADDR		0x41
+#define AVF_REG_ID		0x0106	/* reads 0x008c */
+#define  AVF_ID			0x008c
+#define AVF_REG_STATUS		0x2282	/* read by the vendor driver; 0 when fine */
+
+/*
+ * Read a decoder register: write its address, then read the value, like the
+ * vendor driver does. Both must not be interleaved with other decoder
+ * accesses, hence start_lock.
+ */
+static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
+{
+	u8 addr[2], data[2];
+	int ret;
+
+	lockdep_assert_held(&af9035->start_lock);
+
+	put_unaligned_be16(reg, addr);
+	ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, addr, sizeof(addr));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	ret = af9035_rd_i2c(af9035, AVF_BUS, AVF_ADDR, data, sizeof(data));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	*val = get_unaligned_be16(data);
+
+	return 0;
+}
+
 /* read multiple registers */
 static int af9035_rd_regs(struct af9035 *state, u32 reg, u8 *val, int len)
 {
@@ -931,6 +973,47 @@ static int af9035_s_input(struct file *file, void *priv, unsigned int i)
 	return i ? -EINVAL : 0;
 }
 
+static int af9035_log_status(struct file *file, void *priv)
+{
+	struct af9035 *af9035 = video_drvdata(file);
+	typeof(af9035->stats) *st = &af9035->stats;
+	u16 id = 0, status = 0;
+	u8 gpio = 0;
+	int ret;
+
+	mutex_lock(&af9035->start_lock);
+	if (!af9035->intf) {
+		mutex_unlock(&af9035->start_lock);
+		return -ENODEV;
+	}
+
+	ret = af9035_avf_read(af9035, AVF_REG_ID, &id);
+	if (!ret)
+		ret = af9035_avf_read(af9035, AVF_REG_STATUS, &status);
+	if (!ret)
+		ret = af9035_rd_reg(af9035, 0x00d8de, &gpio);
+
+	v4l2_info(&af9035->v4l2_dev, "streaming: %u user(s)\n",
+		  af9035->running);
+	if (ret)
+		v4l2_info(&af9035->v4l2_dev, "reading status failed: %d\n", ret);
+	else
+		v4l2_info(&af9035->v4l2_dev,
+			  "decoder: ID %.4x, status (0x%.4x) %.4x; bridge 0xd8de: %.2x\n",
+			  id, AVF_REG_STATUS, status, gpio);
+	mutex_unlock(&af9035->start_lock);
+
+	v4l2_info(&af9035->v4l2_dev,
+		  "buffers: %u done, %u with errors, %u fields without a buffer\n",
+		  st->fields, st->error_bufs, st->no_buf);
+	v4l2_info(&af9035->v4l2_dev,
+		  "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
+		  st->missing, st->lost_frames, st->resyncs, st->spliced,
+		  st->garbled, st->bad_hdr, st->bad_video);
+
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_querycap = af9035_querycap,
 	.vidioc_enum_input = af9035_enum_input,
@@ -942,6 +1025,7 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_s_std = af9035_s_std,
 	.vidioc_g_input = af9035_g_input,
 	.vidioc_s_input = af9035_s_input,
+	.vidioc_log_status = af9035_log_status,
 
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
@@ -1792,8 +1876,19 @@ static int af9035_start(struct af9035 *af9035)
 		goto err;
 	}
 
-	ret = af9035_write_blob(af9035, af9035_start_decoder,
-				ARRAY_SIZE(af9035_start_decoder));
+	/* the vendor driver reads the decoder ID after the first entry */
+	ret = af9035_write_blob(af9035, af9035_start_decoder, 1);
+	if (!ret) {
+		u16 id;
+
+		ret = af9035_avf_read(af9035, AVF_REG_ID, &id);
+		if (!ret && id != AVF_ID)
+			dev_warn(&af9035->intf->dev,
+				 "unexpected video decoder ID %.4x\n", id);
+	}
+	if (!ret)
+		ret = af9035_write_blob(af9035, af9035_start_decoder + 1,
+					ARRAY_SIZE(af9035_start_decoder) - 1);
 	if (!ret)
 		ret = af9035_write_blob(af9035, af9035_start_frame,
 					ARRAY_SIZE(af9035_start_frame));
