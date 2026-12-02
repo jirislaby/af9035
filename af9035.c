@@ -1841,6 +1841,8 @@ static void af9035_stop(struct af9035 *af9035)
 
 	if (!--af9035->running && af9035->intf) {
 		dev_dbg(&af9035->intf->dev, "%s\n", __func__);
+		af9035_write_blob(af9035, af9035_stop_stream,
+				  ARRAY_SIZE(af9035_stop_stream));
 		af9035_sleep(af9035);
 		af9035_kill_urbs(af9035);
 		af9035_print_stats(af9035);

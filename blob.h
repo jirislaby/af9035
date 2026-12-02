@@ -404,4 +404,23 @@ static const struct af9035_blob af9035_start_stream[] = {
 	{ .reg = 0x00dd11, 0, 1, { 0x8f } }, /* dual_mode?? */
 };
 
+/*
+ * Stops streaming, before the demodulator is put to sleep. Taken from the
+ * vendor driver: without it, the next stream start produces garbled packet
+ * headers and broken fields.
+ */
+static const struct af9035_blob af9035_stop_stream[] = {
+	{ .reg = 0x00d8b5, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b5) */
+	{ .reg = 0x00d8b4, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b4) */
+	{ .reg = 0x00d8b3, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b3) */
+	{ .reg = 0x00dd24, 0, 1, { 0x03 } }, /* UNK(00dd24) */
+	{ .reg = 0x80f9af, 0, 1, { 0x8c } }, /* TUN_IT9135(00f9af) */
+	{ .reg = 0x80f9e2, 0, 1, { 0x09 } }, /* TUN_IT9135(00f9e2) */
+	{ .reg = 0x00dd22, 0, 1, { 0x00 } }, /* UNK(00dd22) */
+	{ .reg = 0x00dd22, 0, 1, { 0x01 } }, /* UNK(00dd22) */
+	{ .reg = 0x80f9bb, 0, 1, { 0x01 } }, /* TUN_IT9135(00f9bb) */
+	{ .reg = 0x80f9bb, 0, 1, { 0x00 } }, /* TUN_IT9135(00f9bb) */
+	{ .reg = 0x00dda9, 0, 1, { 0x00 } }, /* UNK(00dda9) */
+};
+
 #endif
