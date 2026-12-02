@@ -168,6 +168,12 @@ struct af9035 {
 	unsigned anc_changes;
 	/* jiffies of the last field with video, 0 = none since start */
 	unsigned long last_field;
+	/*
+	 * Signal detection: packets missing in the current field, and one bit
+	 * per each of the last 16 fields: set if more than 4 lines were missing.
+	 */
+	unsigned field_missing;
+	u16 bad_fields;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -877,6 +883,24 @@ static int af9035_querycap(struct file *file, void *priv,
         return 0;
 }
 
+/*
+ * Is there a signal? Only known while streaming: without a signal, the
+ * decoder still sends fields, but tens of lines are missing in each of them
+ * (and with a signal, almost none). Returns -ENODATA when not streaming.
+ */
+static int af9035_has_signal(struct af9035 *af9035)
+{
+	unsigned long last = READ_ONCE(af9035->last_field);
+
+	if (!READ_ONCE(af9035->running) || !last)
+		return -ENODATA;
+
+	if (time_after(jiffies, last + msecs_to_jiffies(200)))
+		return 0;
+
+	return hweight16(READ_ONCE(af9035->bad_fields)) <= 8;
+}
+
 static int af9035_enum_input(struct file *file, void *priv,
 			     struct v4l2_input *i)
 {
@@ -888,6 +912,8 @@ static int af9035_enum_input(struct file *file, void *priv,
 	strscpy(i->name, "Composite", sizeof(i->name));
         i->type = V4L2_INPUT_TYPE_CAMERA;
         i->std = dev->vdev.tvnorms;
+	if (!af9035_has_signal(dev))
+		i->status = V4L2_IN_ST_NO_SIGNAL;
 
         return 0;
 }
@@ -1006,6 +1032,9 @@ static int af9035_log_status(struct file *file, void *priv)
 				  jiffies_to_msecs(jiffies - af9035->last_field));
 		else
 			v4l2_info(&af9035->v4l2_dev, "last field: none yet\n");
+		v4l2_info(&af9035->v4l2_dev, "signal: %s (bad fields %.4x)\n",
+			  af9035_has_signal(af9035) > 0 ? "yes" : "no",
+			  af9035->bad_fields);
 		v4l2_info(&af9035->v4l2_dev,
 			  "decoder ancillary data: %*ph (%u changes)\n",
 			  (int)sizeof(af9035->anc), af9035->anc,
@@ -1356,6 +1385,8 @@ static void missing_video(struct af9035 *af9035, unsigned from, unsigned to)
 	if (from >= to)
 		return;
 
+	af9035->field_missing += to - from;
+
 	if (af9035->stats_armed) {
 		af9035->stats.missing += to - from;
 		dev_dbg_ratelimited(&af9035->intf->dev,
@@ -1392,6 +1423,7 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 	    idx >= PKTS_PER_LINE) {
 		if (af9035->stats_armed)
 			af9035->stats.bad_video++;
+		af9035->field_missing++;
 		dev_dbg_ratelimited(&af9035->intf->dev,
 				    "%s: bad video packet val=%.8x\n",
 				    __func__, val);
@@ -1443,6 +1475,11 @@ static void end_of_field(struct af9035 *af9035)
 
 	/* the tail of the field is missing */
 	missing_video(af9035, af9035->next_pos, FIELD_LINES * PKTS_PER_LINE);
+
+	af9035->bad_fields <<= 1;
+	if (af9035->field_missing > 4 * PKTS_PER_LINE)
+		af9035->bad_fields |= 1;
+	af9035->field_missing = 0;
 	af9035->vpkts = 0;
 	af9035->stats_armed = true;
 
@@ -1894,6 +1931,8 @@ static int af9035_start(struct af9035 *af9035)
 	memset(af9035->anc, 0, sizeof(af9035->anc));
 	af9035->anc_changes = 0;
 	af9035->last_field = 0;
+	af9035->field_missing = 0;
+	af9035->bad_fields = 0;
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
