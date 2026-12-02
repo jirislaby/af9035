@@ -393,7 +393,6 @@ static int af9035_rd_i2c(struct af9035 *state, u8 bus, u8 addr, u8 *val,
 #define AVF_ADDR		0x41
 #define AVF_REG_ID		0x0106	/* reads 0x008c */
 #define  AVF_ID			0x008c
-#define AVF_REG_STATUS		0x2282	/* read by the vendor driver; 0 when fine */
 
 /*
  * Read a decoder register: write its address, then read the value, like the
@@ -1008,21 +1007,12 @@ static int af9035_log_status(struct file *file, void *priv)
 {
 	struct af9035 *af9035 = video_drvdata(file);
 	typeof(af9035->stats) *st = &af9035->stats;
-	u16 id = 0, status = 0;
-	u8 gpio = 0;
-	int ret;
 
 	mutex_lock(&af9035->start_lock);
 	if (!af9035->intf) {
 		mutex_unlock(&af9035->start_lock);
 		return -ENODEV;
 	}
-
-	ret = af9035_avf_read(af9035, AVF_REG_ID, &id);
-	if (!ret)
-		ret = af9035_avf_read(af9035, AVF_REG_STATUS, &status);
-	if (!ret)
-		ret = af9035_rd_reg(af9035, 0x00d8de, &gpio);
 
 	v4l2_info(&af9035->v4l2_dev, "streaming: %u user(s)\n",
 		  af9035->running);
@@ -1040,12 +1030,6 @@ static int af9035_log_status(struct file *file, void *priv)
 			  (int)sizeof(af9035->anc), af9035->anc,
 			  af9035->anc_changes);
 	}
-	if (ret)
-		v4l2_info(&af9035->v4l2_dev, "reading status failed: %d\n", ret);
-	else
-		v4l2_info(&af9035->v4l2_dev,
-			  "decoder: ID %.4x, status (0x%.4x) %.4x; bridge 0xd8de: %.2x\n",
-			  id, AVF_REG_STATUS, status, gpio);
 	mutex_unlock(&af9035->start_lock);
 
 	v4l2_info(&af9035->v4l2_dev,
