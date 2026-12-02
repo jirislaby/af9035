@@ -88,16 +88,12 @@ static unsigned int blobs = BLOB_INIT | BLOB_START1 | BLOB_START2;
 module_param(blobs, uint, 0644);
 MODULE_PARM_DESC(blobs, "Register blobs to write (debugging): 1=init (probe), 2=start1, 4=start2 (default 7)");
 
-/* debugging: write only entries [first, end) of the start blobs; end 0 = all */
-static unsigned int start1_first, start1_end, start2_first, start2_end;
-module_param(start1_first, uint, 0644);
-module_param(start1_end, uint, 0644);
-module_param(start2_first, uint, 0644);
-module_param(start2_end, uint, 0644);
-MODULE_PARM_DESC(start1_first, "First start1 blob entry to write (debugging)");
-MODULE_PARM_DESC(start1_end, "Write start1 blob entries up to this one, exclusive; 0 = all (debugging)");
-MODULE_PARM_DESC(start2_first, "First start2 blob entry to write (debugging)");
-MODULE_PARM_DESC(start2_end, "Write start2 blob entries up to this one, exclusive; 0 = all (debugging)");
+/* debugging: write only the listed entries of the start blobs, e.g. "0-9,12" */
+static char start1_ranges[128], start2_ranges[128];
+module_param_string(start1, start1_ranges, sizeof(start1_ranges), 0644);
+module_param_string(start2, start2_ranges, sizeof(start2_ranges), 0644);
+MODULE_PARM_DESC(start1, "start1 blob entries to write, e.g. 0-9,12 (inclusive); empty = all (debugging)");
+MODULE_PARM_DESC(start2, "start2 blob entries to write, e.g. 0-9,12 (inclusive); empty = all (debugging)");
 
 #define AF_PACKET_SIZE		184
 /* one field (720x288) and one frame (720x576) of 16bit UYVY */
@@ -459,20 +455,45 @@ static int af9035_write_blob(struct af9035 *af9035,
 	return 0;
 }
 
-/* write entries [first, end) of @blob; end 0 (or past the size) = up to the end */
-static int af9035_write_blob_range(struct af9035 *af9035,
-				   const struct af9035_blob *blob,
-				   unsigned size, unsigned first, unsigned end)
+/*
+ * Write the entries of @blob listed in @ranges ("a-b,c,...", inclusive), or
+ * all of them if @ranges is empty.
+ */
+static int af9035_write_blob_ranges(struct af9035 *af9035,
+				    const struct af9035_blob *blob,
+				    unsigned size, const char *ranges)
 {
-	if (!end || end > size)
-		end = size;
-	if (first >= end)
-		return 0;
+	char buf[128], *p = buf, *tok;
+	int ret;
 
-	dev_dbg(&af9035->intf->dev, "%s: entries %u-%u of %u\n", __func__,
-		first, end - 1, size);
+	strscpy(buf, ranges, sizeof(buf));
+	if (!*strim(buf))
+		return af9035_write_blob(af9035, blob, size);
 
-	return af9035_write_blob(af9035, blob + first, end - first);
+	while ((tok = strsep(&p, ","))) {
+		unsigned a, b;
+
+		tok = strim(tok);
+		if (!*tok)
+			continue;
+		if (sscanf(tok, "%u-%u", &a, &b) != 2) {
+			if (kstrtouint(tok, 10, &a))
+				return -EINVAL;
+			b = a;
+		}
+		if (b >= size)
+			b = size - 1;
+		if (a > b)
+			continue;
+
+		dev_dbg(&af9035->intf->dev, "%s: entries %u-%u of %u\n",
+			__func__, a, b, size);
+		ret = af9035_write_blob(af9035, blob + a, b - a + 1);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int af9035_identify_state(struct af9035 *state)
@@ -1818,9 +1839,9 @@ static int af9035_start(struct af9035 *af9035)
 
 	ret = 0;
 	if (blobs & BLOB_START1)
-		ret = af9035_write_blob_range(af9035, af9035_start_blob1,
-					      ARRAY_SIZE(af9035_start_blob1),
-					      start1_first, start1_end);
+		ret = af9035_write_blob_ranges(af9035, af9035_start_blob1,
+					       ARRAY_SIZE(af9035_start_blob1),
+					       start1_ranges);
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 1st blob failed\n", __func__);
 		goto err;
@@ -1834,9 +1855,9 @@ static int af9035_start(struct af9035 *af9035)
 	}
 
 	if (blobs & BLOB_START2)
-		ret = af9035_write_blob_range(af9035, af9035_start_blob2,
-					      ARRAY_SIZE(af9035_start_blob2),
-					      start2_first, start2_end);
+		ret = af9035_write_blob_ranges(af9035, af9035_start_blob2,
+					       ARRAY_SIZE(af9035_start_blob2),
+					       start2_ranges);
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
