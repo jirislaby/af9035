@@ -163,6 +163,11 @@ struct af9035 {
 		unsigned fields, error_bufs, no_buf, missing, lost_frames,
 			 resyncs, spliced, garbled, bad_hdr, bad_video;
 	} stats;
+	/* last decoder ancillary data (4 user data words) and their changes */
+	u8 anc[4];
+	unsigned anc_changes;
+	/* jiffies of the last field with video, 0 = none since start */
+	unsigned long last_field;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -995,6 +1000,17 @@ static int af9035_log_status(struct file *file, void *priv)
 
 	v4l2_info(&af9035->v4l2_dev, "streaming: %u user(s)\n",
 		  af9035->running);
+	if (af9035->running) {
+		if (af9035->last_field)
+			v4l2_info(&af9035->v4l2_dev, "last field: %u ms ago\n",
+				  jiffies_to_msecs(jiffies - af9035->last_field));
+		else
+			v4l2_info(&af9035->v4l2_dev, "last field: none yet\n");
+		v4l2_info(&af9035->v4l2_dev,
+			  "decoder ancillary data: %*ph (%u changes)\n",
+			  (int)sizeof(af9035->anc), af9035->anc,
+			  af9035->anc_changes);
+	}
 	if (ret)
 		v4l2_info(&af9035->v4l2_dev, "reading status failed: %d\n", ret);
 	else
@@ -1423,6 +1439,8 @@ static void end_of_field(struct af9035 *af9035)
 	if (!af9035->vpkts)
 		return;
 
+	af9035->last_field = jiffies ?: 1;
+
 	/* the tail of the field is missing */
 	missing_video(af9035, af9035->next_pos, FIELD_LINES * PKTS_PER_LINE);
 	af9035->vpkts = 0;
@@ -1495,6 +1513,13 @@ static void demux_one(struct af9035 *af9035,
 			write_audio(af9035, pkt->data, to_read);
 		break;
 	case TYPE_ANC:
+		/* 00 ff ff, DID, DBN, DC, 4 user data words, checksum, filler */
+		if (!memcmp(pkt->data, "\x00\xff\xff", 3) &&
+		    memcmp(af9035->anc, &pkt->data[6], sizeof(af9035->anc))) {
+			memcpy(af9035->anc, &pkt->data[6], sizeof(af9035->anc));
+			af9035->anc_changes++;
+		}
+		break;
 	case TYPE_COUNTER:
 		break;
 	default:
@@ -1866,6 +1891,9 @@ static int af9035_start(struct af9035 *af9035)
 	af9035->resync_skipped = 0;
 	af9035->stats_armed = false;
 	memset(&af9035->stats, 0, sizeof(af9035->stats));
+	memset(af9035->anc, 0, sizeof(af9035->anc));
+	af9035->anc_changes = 0;
+	af9035->last_field = 0;
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
