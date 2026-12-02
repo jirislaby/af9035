@@ -464,7 +464,7 @@ static int af9035_identify_state(struct af9035 *state)
 	if (ret < 0)
 		goto err;
 
-	dev_info(&intf->dev, "chip_version=%02x chip_type=%04x prechip_version=%02x\n",
+	dev_dbg(&intf->dev, "chip_version=%02x chip_type=%04x prechip_version=%02x\n",
 		 state->chip_version, state->chip_type, state->prechip_version);
 
 	/* Read and store eeprom */
@@ -622,8 +622,7 @@ static int af9035_download_firmware(struct af9035 *state,
 		goto err;
 	}
 
-	dev_info(&intf->dev, "firmware version=%d.%d.%d.%d\n",
-		 rbuf[0], rbuf[1], rbuf[2], rbuf[3]);
+	dev_dbg(&intf->dev, "firmware version=%d.%d.%d.%d\n", rbuf[0], rbuf[1], rbuf[2], rbuf[3]);
 
 	return 0;
 
@@ -1834,10 +1833,10 @@ static void af9035_print_stats(struct af9035 *af9035)
 {
 	typeof(af9035->stats) *st = &af9035->stats;
 
-	dev_info(&af9035->intf->dev,
+	dev_dbg(&af9035->intf->dev,
 		 "buffers: %u done, %u with errors, %u fields without a buffer\n",
 		 st->fields, st->error_bufs, st->no_buf);
-	dev_info(&af9035->intf->dev,
+	dev_dbg(&af9035->intf->dev,
 		 "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
 		 st->missing, st->lost_frames, st->resyncs, st->spliced,
 		 st->garbled, st->bad_hdr, st->bad_video);
@@ -2096,7 +2095,7 @@ static int af9035_dev_init(struct af9035 *af9035)
 	if (ret < 0)
 		goto err;
 
-	dev_info(&af9035->intf->dev, "%s: state=%s\n", __func__,
+	dev_dbg(&af9035->intf->dev, "%s: state=%s\n", __func__,
 		 ret == COLD ? "COLD" : "WARM");
 
 	if (ret == COLD) {
@@ -2160,7 +2159,7 @@ static int af9035_probe(struct usb_interface *intf,
 	struct af9035 *af9035;
 	int ret;
 
-	dev_info(&intf->dev, "%s: altset=%u\n", __func__,
+	dev_dbg(&intf->dev, "%s: altset=%u\n", __func__,
 		 intf->cur_altsetting->desc.bAlternateSetting);
 
 	if (intf->cur_altsetting->desc.bAlternateSetting != 1) {
@@ -2183,12 +2182,11 @@ static int af9035_probe(struct usb_interface *intf,
 		ret = usb_set_interface(interface_to_usbdev(intf),
 				intf->cur_altsetting->desc.bInterfaceNumber, 1);
 		if (ret) {
-			dev_info(&intf->dev, "%s: cannot set altset to 1\n",
-				 __func__);
+			dev_err(&intf->dev, "%s: cannot set altset to 1\n", __func__);
 			return ret;
 		}
 
-		dev_info(&intf->dev, "%s: altset=%u\n", __func__,
+		dev_dbg(&intf->dev, "%s: altset=%u\n", __func__,
 			 intf->cur_altsetting->desc.bAlternateSetting);
 	}
 
@@ -2250,8 +2248,7 @@ static void af9035_disconnect(struct usb_interface *intf)
 
 	usb_set_intfdata(intf, NULL);
 
-	dev_info(&intf->dev, "%s: %zu\n", __func__,
-		 intf->cur_altsetting - intf->altsetting);
+	dev_dbg(&intf->dev, "%s: %zu\n", __func__, intf->cur_altsetting - intf->altsetting);
 
 	af9035_audio_free(af9035);
 	af9035_video_free(af9035);
