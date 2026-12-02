@@ -170,6 +170,8 @@ struct af9035 {
 	/* buffer being filled; filling_ok if it got the field from its start */
 	struct af9035_buf *filling;
 	bool filling_ok;
+	/* video packets missing in the buffer being filled */
+	unsigned filling_missing;
 	off_t off;
 };
 
@@ -1268,6 +1270,8 @@ static void missing_video(struct af9035 *af9035, unsigned from, unsigned to)
 	    af9035->filling != af9035->cur_buf)
 		return;
 
+	af9035->filling_missing += to - from;
+
 	for (unsigned pos = max(from, PKTS_PER_LINE); pos < to; pos++)
 		memcpy(af9035->cur_frame + video_offset(af9035, field, pos),
 		       af9035->cur_frame +
@@ -1315,6 +1319,7 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 		 */
 		af9035->filling = af9035->cur_buf;
 		af9035->filling_ok = !row && !idx && (!interlaced || !field);
+		af9035->filling_missing = 0;
 	}
 
 	missing_video(af9035, af9035->next_pos, row * PKTS_PER_LINE + idx);
@@ -1371,7 +1376,12 @@ static void end_of_field(struct af9035 *af9035)
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
 			      af9035_image_size(af9035->field_mode));
 	af9035->stats.fields++;
-	if (af9035->filling == buf && af9035->filling_ok) {
+	/*
+	 * Hiding a few missing packets is fine, but not more than a line (e.g.
+	 * while the decoder locks after a stream start).
+	 */
+	if (af9035->filling == buf && af9035->filling_ok &&
+	    af9035->filling_missing <= PKTS_PER_LINE) {
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	} else {
 		af9035->stats.error_bufs++;
