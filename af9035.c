@@ -1376,11 +1376,12 @@ static void end_of_field(struct af9035 *af9035)
 			      af9035_image_size(af9035->field_mode));
 	af9035->stats.fields++;
 	/*
-	 * Hiding a few missing packets is fine, but not more than a line (e.g.
+	 * Hiding a few missing packets is fine (the device sometimes drops 13
+	 * of them, i.e. less than 2 lines), but not more than 4 lines (e.g.
 	 * while the decoder locks after a stream start).
 	 */
 	if (af9035->filling == buf && af9035->filling_ok &&
-	    af9035->filling_missing <= PKTS_PER_LINE) {
+	    af9035->filling_missing <= 4 * PKTS_PER_LINE) {
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	} else {
 		af9035->stats.error_bufs++;
