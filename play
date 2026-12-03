@@ -3,6 +3,6 @@
 ffmpeg -loglevel warning \
       -f v4l2 -timestamps mono2abs -input_format uyvy422 -video_size 720x576 -i /dev/video2 \
       -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=dxgrab \
-      -vf setfield=tff,bwdif,crop=720:560:0:0 -af 'asetpts=STARTPTS+N/SR/TB' \
+      -vf setfield=tff,bwdif,crop=720:560:0:0 -af 'aresample=async=1000:min_hard_comp=0.1' \
       -c:v rawvideo -c:a pcm_s16le -f nut - \
     | mpv --profile=low-latency --video-aspect-override=4:3 -ao alsa --audio-device=alsa/sysdefault:CARD=PCH -
