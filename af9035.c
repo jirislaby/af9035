@@ -471,7 +471,7 @@ static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
 #define  AVF_VOLUME_DEFAULT	0x4000
 #define  AVF_VOLUME_MAX		0x8000
 
-/* the default Y curve, as written by the vendor sequence (start_decoder) */
+/* the default Y curve, as the vendor driver writes it */
 static const u16 avf_lut_y[AVF_LUT_SIZE] = {
 	0x001, 0x022, 0x043, 0x064, 0x085, 0x0a6, 0x0c7, 0x0e8,
 	0x109, 0x12a, 0x14b, 0x16c, 0x18d, 0x1ae, 0x1cf, 0x1f0,
