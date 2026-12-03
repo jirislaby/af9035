@@ -1681,6 +1681,7 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 static void end_of_field(struct af9035 *af9035)
 {
 	struct af9035_buf *buf = af9035->cur_buf;
+	unsigned int sequence;
 
 	if (!af9035->vpkts)
 		return;
@@ -1699,6 +1700,14 @@ static void end_of_field(struct af9035 *af9035)
 
 	if (!atomic_read(&af9035->video_stream))
 		return;
+
+	/*
+	 * Count frames even when there is no buffer, so that userspace can see
+	 * the drops. Both fields of a frame share the number.
+	 */
+	sequence = af9035->sequence;
+	if (af9035->field)
+		af9035->sequence++;
 
 	if (!buf) {
 		af9035->stats.no_buf++;
@@ -1721,9 +1730,7 @@ static void end_of_field(struct af9035 *af9035)
 			return;
 		buf->vb.field = V4L2_FIELD_INTERLACED;
 	}
-	buf->vb.sequence = af9035->sequence;
-	if (af9035->field)
-		af9035->sequence++;
+	buf->vb.sequence = sequence;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
 			      af9035_image_size(af9035->field_mode));
