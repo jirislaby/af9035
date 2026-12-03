@@ -1,8 +1,17 @@
 #!/usr/bin/bash
 
-ffmpeg -loglevel warning \
-      -f v4l2 -timestamps mono2abs -input_format uyvy422 -video_size 720x576 -i /dev/video2 \
-      -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=dxgrab \
-      -vf setfield=tff,bwdif=send_frame,crop=720:560:0:0 -af 'aresample=async=1000:min_hard_comp=0.1' \
-      -c:v rawvideo -c:a pcm_s16le -f nut - \
-    | mpv --profile=low-latency --cache=no --demuxer-readahead-secs=0.2 --audio-buffer=0.2 --video-aspect-override=4:3 -ao alsa --audio-device=alsa/sysdefault:CARD=PCH -
+SRC=${SRC:-/dev/video2}
+
+# mpv reads both the video and the audio directly (via libavdevice), with
+# timestamps from the same (wall) clock, so that they stay in sync. This
+# recovers from glitches (e.g. fast forward on a VCR) much better than a pipe
+# from ffmpeg. The options in demuxer-lavf-o go to both inputs, each takes its
+# own (warnings about the others are harmless).
+exec mpv "av://v4l2:$SRC" \
+	--audio-file=av://alsa:hw:CARD=dxgrab \
+	--demuxer-lavf-o=timestamps=abs,ch_layout=stereo,sample_rate=48000 \
+	--vf=lavfi=[setfield=tff,bwdif=send_frame,crop=720:560:0:0] \
+	--video-aspect-override=4:3 \
+	--profile=low-latency --audio-buffer=0.2 --cache=no \
+	--ao=alsa --audio-device=alsa/sysdefault:CARD=PCH \
+	"$@"
