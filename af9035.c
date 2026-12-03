@@ -8,6 +8,7 @@
 
 #include <linux/atomic.h>
 #include <linux/delay.h>
+#include <linux/debugfs.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/list.h>
@@ -130,6 +131,10 @@ struct af9035 {
 	struct work_struct snd_trigger;
 	bool snd_running; /* audio holds an af9035_start() reference */
 	struct snd_card *snd;
+
+	/* debugfs: decoder register access for experiments */
+	struct dentry *debugfs;
+	u16 dbg_reg;
 	struct snd_pcm_substream *snd_substream;
 	size_t snd_buffer_pos;
 	size_t snd_period_pos;
@@ -399,6 +404,20 @@ static int af9035_rd_i2c(struct af9035 *state, u8 bus, u8 addr, u8 *val,
  * vendor driver does. Both must not be interleaved with other decoder
  * accesses, hence start_lock.
  */
+static int af9035_avf_write(struct af9035 *af9035, u16 reg, u16 val)
+{
+	u8 buf[4];
+	int ret;
+
+	lockdep_assert_held(&af9035->start_lock);
+
+	put_unaligned_be16(reg, buf);
+	put_unaligned_be16(val, buf + 2);
+	ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, buf, sizeof(buf));
+
+	return ret > 0 ? -EIO : ret;
+}
+
 static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
 {
 	u8 addr[2], data[2];
@@ -2279,6 +2298,79 @@ static void af9035_dev_exit(struct af9035 *af9035)
 	af9035_stream_free(af9035);
 }
 
+/*
+ * debugfs file avf_reg: write "reg" to select a decoder register, or
+ * "reg val" to also write it; read to get the selected register's value.
+ * Numbers are hexadecimal.
+ */
+static ssize_t af9035_dbg_reg_read(struct file *file, char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct af9035 *af9035 = file->private_data;
+	char buf[32];
+	u16 val;
+	int ret, len;
+
+	if (*ppos)
+		return 0;
+
+	mutex_lock(&af9035->start_lock);
+	ret = af9035->intf ? af9035_avf_read(af9035, af9035->dbg_reg, &val) :
+		-ENODEV;
+	mutex_unlock(&af9035->start_lock);
+	if (ret)
+		return ret;
+
+	len = scnprintf(buf, sizeof(buf), "%04x: %04x\n", af9035->dbg_reg, val);
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static ssize_t af9035_dbg_reg_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct af9035 *af9035 = file->private_data;
+	char buf[32];
+	unsigned int reg, val;
+	int n, ret = 0;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = 0;
+
+	n = sscanf(buf, "%x %x", &reg, &val);
+	if (n < 1 || reg > 0xffff || (n == 2 && val > 0xffff))
+		return -EINVAL;
+
+	mutex_lock(&af9035->start_lock);
+	af9035->dbg_reg = reg;
+	if (n == 2)
+		ret = af9035->intf ? af9035_avf_write(af9035, reg, val) : -ENODEV;
+	mutex_unlock(&af9035->start_lock);
+
+	return ret ?: count;
+}
+
+static const struct file_operations af9035_dbg_reg_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = af9035_dbg_reg_read,
+	.write = af9035_dbg_reg_write,
+	.llseek = default_llseek,
+};
+
+static void af9035_debugfs_init(struct af9035 *af9035)
+{
+	char name[64];
+
+	snprintf(name, sizeof(name), "af9035-%s", dev_name(&af9035->intf->dev));
+	af9035->debugfs = debugfs_create_dir(name, NULL);
+	debugfs_create_file("avf_reg", 0600, af9035->debugfs, af9035,
+			    &af9035_dbg_reg_fops);
+}
+
 static int af9035_check_endpoints(struct usb_interface *intf)
 {
 	static const u8 bulk_eps[] = { 0x02, 0x81, 0 };
@@ -2375,6 +2467,7 @@ static int af9035_probe(struct usb_interface *intf,
 		goto err_video;
 
 	usb_set_intfdata(intf, af9035);
+	af9035_debugfs_init(af9035);
 
 	return 0;
 err_video:
@@ -2401,6 +2494,7 @@ static void af9035_disconnect(struct usb_interface *intf)
 
 	dev_dbg(&intf->dev, "%s: %zu\n", __func__, intf->cur_altsetting - intf->altsetting);
 
+	debugfs_remove_recursive(af9035->debugfs);
 	af9035_audio_free(af9035);
 	af9035_video_free(af9035);
 
