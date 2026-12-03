@@ -20,6 +20,8 @@
 #include <linux/usb.h>
 
 #include <media/v4l2-device.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/videobuf2-vmalloc.h>
@@ -138,6 +140,10 @@ struct af9035 {
 	struct snd_pcm_substream *snd_substream;
 	size_t snd_buffer_pos;
 	size_t snd_period_pos;
+
+	/* picture controls, applied on each stream start */
+	struct v4l2_ctrl_handler ctrl_handler;
+	int brightness, contrast, saturation;
 
 	struct mutex vb2q_lock;
 	struct mutex v4l2_lock;
@@ -416,6 +422,87 @@ static int af9035_avf_write(struct af9035 *af9035, u16 reg, u16 val)
 	ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, buf, sizeof(buf));
 
 	return ret > 0 ? -EIO : ret;
+}
+
+/* write consecutive registers (the decoder increments the address) */
+static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
+				  const u16 *vals, unsigned int n)
+{
+	/* 2 address bytes + data must fit into one I2C write request */
+	enum { MAX_WORDS = 24 };
+	u8 buf[2 + 2 * MAX_WORDS];
+
+	lockdep_assert_held(&af9035->start_lock);
+
+	while (n) {
+		unsigned int words = min(n, MAX_WORDS);
+		int ret;
+
+		put_unaligned_be16(reg, buf);
+		for (unsigned int i = 0; i < words; i++)
+			put_unaligned_be16(vals[i], buf + 2 + 2 * i);
+
+		ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, buf,
+				    2 + 2 * words);
+		if (ret)
+			return ret > 0 ? -EIO : ret;
+
+		reg += words;
+		vals += words;
+		n -= words;
+	}
+
+	return 0;
+}
+
+/*
+ * The decoder maps each of Cr, Cb and Y (10-bit) through a transfer curve of
+ * 33 points: a table of 16-bit registers. Brightness, contrast and saturation
+ * are implemented by modifying the default curves.
+ */
+#define AVF_REG_LUT_CR		0x2081
+#define AVF_REG_LUT_CB		0x20a2
+#define AVF_REG_LUT_Y		0x20c3
+#define AVF_LUT_SIZE		33
+
+/* the default Y curve, as read from the decoder */
+static const u16 avf_lut_y[AVF_LUT_SIZE] = {
+	0x001, 0x022, 0x043, 0x064, 0x085, 0x0a6, 0x0c7, 0x0e8,
+	0x109, 0x12a, 0x14b, 0x16c, 0x18d, 0x1ae, 0x1cf, 0x1f0,
+	0x210, 0x231, 0x252, 0x273, 0x294, 0x2b5, 0x2d6, 0x2f7,
+	0x318, 0x339, 0x35a, 0x37b, 0x39c, 0x3bd, 0x3de, 0x3ff,
+	0x3ff,
+};
+
+/* the default Cr and Cb curves: gain 35/32 around 512 */
+static int avf_lut_c(unsigned int i)
+{
+	return 35 * i - 48;
+}
+
+static int af9035_apply_picture(struct af9035 *af9035)
+{
+	u16 y[AVF_LUT_SIZE], c[AVF_LUT_SIZE];
+	int ret;
+
+	for (unsigned int i = 0; i < AVF_LUT_SIZE; i++) {
+		/* contrast around black (64), brightness as an offset */
+		y[i] = clamp(64 + (avf_lut_y[i] - 64) * af9035->contrast / 128 +
+			     2 * af9035->brightness, 0, 0x3ff);
+		/* saturation around the chroma zero (512) */
+		c[i] = clamp(512 + (avf_lut_c(i) - 512) * af9035->saturation /
+			     128, 0, 0x3ff);
+	}
+
+	ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_Y, y, AVF_LUT_SIZE);
+	if (!ret)
+		ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_CB, c,
+					     AVF_LUT_SIZE);
+	if (!ret)
+		ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_CR, c,
+					     AVF_LUT_SIZE);
+
+	return ret;
 }
 
 static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
@@ -875,6 +962,7 @@ static void af9035_release(struct v4l2_device *v4l2_dev)
 	struct af9035 *af9035 = container_of(v4l2_dev, struct af9035, v4l2_dev);
 
 	v4l2_device_unregister(&af9035->v4l2_dev);
+	v4l2_ctrl_handler_free(&af9035->ctrl_handler);
 	pr_info("%s: FREE\n", __func__);
 	kfree(af9035);
 }
@@ -1055,6 +1143,8 @@ static int af9035_log_status(struct file *file, void *priv)
 	}
 	mutex_unlock(&af9035->start_lock);
 
+	v4l2_ctrl_handler_log_status(&af9035->ctrl_handler,
+				     af9035->v4l2_dev.name);
 	v4l2_info(&af9035->v4l2_dev,
 		  "buffers: %u done, %u with errors, %u fields without a buffer\n",
 		  st->fields, st->error_bufs, st->no_buf);
@@ -1078,6 +1168,8 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_g_input = af9035_g_input,
 	.vidioc_s_input = af9035_s_input,
 	.vidioc_log_status = af9035_log_status,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
@@ -1088,6 +1180,58 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
+
+static int af9035_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct af9035 *af9035 = container_of(ctrl->handler, struct af9035,
+					     ctrl_handler);
+	int ret = 0;
+
+	mutex_lock(&af9035->start_lock);
+	switch (ctrl->id) {
+	case V4L2_CID_BRIGHTNESS:
+		af9035->brightness = ctrl->val;
+		break;
+	case V4L2_CID_CONTRAST:
+		af9035->contrast = ctrl->val;
+		break;
+	case V4L2_CID_SATURATION:
+		af9035->saturation = ctrl->val;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	/* otherwise applied on stream start */
+	if (!ret && af9035->running && af9035->intf)
+		ret = af9035_apply_picture(af9035);
+	mutex_unlock(&af9035->start_lock);
+
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops af9035_ctrl_ops = {
+	.s_ctrl = af9035_s_ctrl,
+};
+
+static int af9035_ctrls_init(struct af9035 *af9035)
+{
+	struct v4l2_ctrl_handler *hdl = &af9035->ctrl_handler;
+
+	af9035->brightness = 0;
+	af9035->contrast = 128;
+	af9035->saturation = 128;
+
+	v4l2_ctrl_handler_init(hdl, 3);
+	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_BRIGHTNESS,
+			  -128, 127, 1, af9035->brightness);
+	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_CONTRAST,
+			  0, 255, 1, af9035->contrast);
+	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_SATURATION,
+			  0, 255, 1, af9035->saturation);
+
+	return hdl->error;
+}
 
 static int af9035_video_init(struct af9035 *af9035)
 {
@@ -1114,11 +1258,18 @@ static int af9035_video_init(struct af9035 *af9035)
 		goto err;
 	}
 
+	ret = af9035_ctrls_init(af9035);
+	if (ret) {
+		dev_err(&intf->dev, "Could not create controls\n");
+		goto err_ctrls;
+	}
+
 	af9035->v4l2_dev.release = af9035_release;
+	af9035->v4l2_dev.ctrl_handler = &af9035->ctrl_handler;
 	ret = v4l2_device_register(&intf->dev, &af9035->v4l2_dev);
 	if (ret < 0) {
 		dev_err(&intf->dev, "Could not register v4l2 device\n");
-		goto err;
+		goto err_ctrls;
 	}
 
 	/* Video structure */
@@ -1141,6 +1292,8 @@ static int af9035_video_init(struct af9035 *af9035)
 	return 0;
 err_v4l2:
 	v4l2_device_unregister(&af9035->v4l2_dev);
+err_ctrls:
+	v4l2_ctrl_handler_free(&af9035->ctrl_handler);
 err:
 	return ret;
 }
@@ -1983,6 +2136,8 @@ static int af9035_start(struct af9035 *af9035)
 	if (!ret)
 		ret = af9035_write_blob(af9035, af9035_start_stream,
 					ARRAY_SIZE(af9035_start_stream));
+	if (!ret)
+		ret = af9035_apply_picture(af9035);
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
