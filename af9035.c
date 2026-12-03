@@ -56,27 +56,6 @@
 #define WARM			0
 #define COLD			1
 
-/*
- * The I2C speed register is calculated with:
- *    I2C speed register = (1000000000 / (24.4 * 16 * I2C_speed))
- *
- * 0x7 is ~366 kbps
- * 0xd is ~197 kbps
- */
-#define I2C_SPEED_366K 0x7
-#define I2C_SPEED_197k 0xd
-
-#define EEPROM_BASE_AF9035        0x42f5
-#define EEPROM_SHIFT                0x10
-
-#define EEPROM_IR_MODE              0x18
-#define EEPROM_TS_MODE              0x31
-#define EEPROM_2ND_DEMOD_ADDR       0x32
-#define EEPROM_IR_TYPE              0x34
-#define EEPROM_1_IF_L               0x38
-#define EEPROM_1_IF_H               0x39
-#define EEPROM_1_TUNER_ID           0x3c
-
 #define AF9035_FIRMWARE "af9035.fw"
 
 #define STREAM_BUFS		15
@@ -91,21 +70,6 @@
 #define AF_FIELD_SIZE		(720 * 2 * 288)
 #define AF_FRAME_SIZE		(2 * AF_FIELD_SIZE)
 
-static const u32 clock_lut_af9035[] = {
-	20480000, /*      FPGA */
-	16384000, /* 16.38 MHz */
-	20480000, /* 20.48 MHz */
-	36000000, /* 36.00 MHz */
-	30000000, /* 30.00 MHz */
-	26000000, /* 26.00 MHz */
-	28000000, /* 28.00 MHz */
-	32000000, /* 32.00 MHz */
-	34000000, /* 34.00 MHz */
-	24000000, /* 24.00 MHz */
-	22000000, /* 22.00 MHz */
-	12000000, /* 12.00 MHz */
-};
-
 struct af9035_buf {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
@@ -115,12 +79,6 @@ struct af9035 {
 #define BUF_LEN 64
 	u8 buf[BUF_LEN];
 	u8 seq; /* packet sequence number */
-
-	u8 prechip_version;
-	u8 chip_version;
-	u16 chip_type;
-
-	u8 eeprom[256];
 
 	struct usb_interface *intf;
 	unsigned running;
@@ -610,29 +568,6 @@ static int af9035_rd_reg(struct af9035 *state, u32 reg, u8 *val)
 	return af9035_rd_regs(state, reg, val, 1);
 }
 
-#if 0
-/* write single register with mask */
-static int af9035_wr_reg_mask(struct af9035 *state, u32 reg, u8 val,
-		u8 mask)
-{
-	int ret;
-	u8 tmp;
-
-	/* no need for read if whole reg is written */
-	if (mask != 0xff) {
-		ret = af9035_rd_regs(state, reg, &tmp, 1);
-		if (ret)
-			return ret;
-
-		val &= mask;
-		tmp &= ~mask;
-		val |= tmp;
-	}
-
-	return af9035_wr_regs(state, reg, &val, 1);
-}
-#endif
-
 static int af9035_write_blob(struct af9035 *af9035,
 			     const struct af9035_blob *blob, unsigned size)
 {
@@ -666,8 +601,8 @@ static int af9035_write_blob(struct af9035 *af9035,
 static int af9035_identify_state(struct af9035 *state)
 {
 	struct usb_interface *intf = state->intf;
-	int ret, i;
-	u8 tmp;
+	int ret;
+	u8 prechip_version;
 	u8 wbuf[1] = { 1 };
 	u8 rbuf[4];
 	struct usb_req req = { CMD_FW_QUERYINFO, 0, sizeof(wbuf), wbuf,
@@ -677,31 +612,12 @@ static int af9035_identify_state(struct af9035 *state)
 	if (ret < 0)
 		goto err;
 
-	state->chip_version = rbuf[0];
-	state->chip_type = rbuf[2] << 8 | rbuf[1] << 0;
-
-	ret = af9035_rd_reg(state, 0x384f, &state->prechip_version);
+	ret = af9035_rd_reg(state, 0x384f, &prechip_version);
 	if (ret < 0)
 		goto err;
 
 	dev_dbg(&intf->dev, "chip_version=%02x chip_type=%04x prechip_version=%02x\n",
-		 state->chip_version, state->chip_type, state->prechip_version);
-
-	/* Read and store eeprom */
-	for (i = 0; i < 256; i += 32) {
-		ret = af9035_rd_regs(state, EEPROM_BASE_AF9035 + i,
-				     &state->eeprom[i],
-				     32);
-		if (ret < 0)
-			goto err;
-	}
-
-	print_hex_dump_bytes("ee: ", DUMP_PREFIX_OFFSET, state->eeprom, 256);
-
-	/* check for dual tuner mode */
-	tmp = state->eeprom[EEPROM_TS_MODE];
-	if (tmp != 0)
-		dev_warn(&intf->dev, "ts mode=%u not supported!", tmp);
+		rbuf[0], rbuf[2] << 8 | rbuf[1], prechip_version);
 
 	ret = af9035_ctrl_msg(state, &req);
 	if (ret < 0)
@@ -850,53 +766,6 @@ err:
 	dev_dbg(&intf->dev, "%s: failed=%d\n", __func__, ret);
 
 	return ret;
-}
-
-static int af9035_read_config(struct af9035 *state)
-{
-	struct usb_interface *intf = state->intf;
-	int ret;
-	u8 tmp;
-	u16 tmp16;
-
-	WARN_ON(state->eeprom[EEPROM_IR_MODE]);
-	WARN_ON(state->eeprom[EEPROM_IR_TYPE]);
-
-	/* tuner */
-	tmp = state->eeprom[EEPROM_1_TUNER_ID];
-	if (tmp != 0) {
-		dev_warn(&intf->dev, "tuner id=%02x not supported\n", tmp);
-		return -EINVAL;
-	}
-
-	/* tuner IF frequency */
-	tmp = state->eeprom[EEPROM_1_IF_L];
-	tmp16 = tmp << 0;
-	tmp = state->eeprom[EEPROM_1_IF_H];
-	tmp16 |= tmp << 8;
-	if (tmp16 != 0) {
-		dev_err(&intf->dev, "freq not zero (%u)\n", tmp16);
-		return -EINVAL;
-	}
-
-	/* get demod clock */
-	ret = af9035_rd_reg(state, 0x00d800, &tmp);
-	if (ret < 0) {
-		dev_err(&intf->dev, "demod clock read failed\n");
-		return ret;
-	}
-
-	tmp = (tmp >> 0) & 0x0f;
-
-	if (tmp >= ARRAY_SIZE(clock_lut_af9035)) {
-		dev_err(&intf->dev, "invalid clock offset: %u\n", tmp);
-		return -EINVAL;
-	}
-
-	dev_dbg(&intf->dev, "demod clk=%u -> %u kHz\n", tmp,
-		clock_lut_af9035[tmp] / 1000);
-
-	return 0;
 }
 
 /* =========================== V4L =========================== */
@@ -2634,23 +2503,6 @@ static int af9035_sleep(struct af9035 *af9035)
 	return 0;
 }
 
-static int af9035_frontend_init(struct af9035 *af9035)
-{
-	int ret;
-
-	/* I2C master bus 1,3 clock speed 366k */
-	ret = af9035_wr_reg(af9035, 0x00f103, I2C_SPEED_197k);
-	if (ret < 0)
-		return ret;
-
-	/* tuner type */
-	ret = af9035_wr_reg(af9035, 0xf641, 0x26);
-	if (ret < 0)
-		return ret;
-
-	return af9035_sleep(af9035);
-}
-
 static int af9035_dev_init(struct af9035 *af9035)
 {
 	int ret;
@@ -2668,15 +2520,12 @@ static int af9035_dev_init(struct af9035 *af9035)
 			goto err;
 	}
 
-	ret = af9035_read_config(af9035);
-	if (ret < 0)
-		goto err;
-
 	ret = af9035_stream_init(af9035);
 	if (ret < 0)
 		goto err;
 
-	ret = af9035_frontend_init(af9035);
+	/* the demodulator is not used, keep it asleep */
+	ret = af9035_sleep(af9035);
 	if (ret < 0)
 		goto err_stream;
 
