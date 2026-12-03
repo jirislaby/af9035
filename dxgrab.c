@@ -86,12 +86,12 @@
 #define AF_FIELD_SIZE		(720 * 2 * 288)
 #define AF_FRAME_SIZE		(2 * AF_FIELD_SIZE)
 
-struct af9035_buf {
+struct dxgrab_buf {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
 };
 
-struct af9035 {
+struct dxgrab {
 #define BUF_LEN 64
 	u8 buf[BUF_LEN];
 	u8 seq; /* packet sequence number */
@@ -107,7 +107,7 @@ struct af9035 {
 
 	atomic_t snd_stream;
 	struct work_struct snd_trigger;
-	bool snd_running; /* audio holds an af9035_start() reference */
+	bool snd_running; /* audio holds an dxgrab_start() reference */
 	struct snd_card *snd;
 
 	/* debugfs: decoder register access for experiments */
@@ -137,7 +137,7 @@ struct af9035 {
 	spinlock_t buflock;
 	struct list_head bufs;
 	void *cur_frame;
-	struct af9035_buf *cur_buf;
+	struct dxgrab_buf *cur_buf;
 
 	unsigned packet_buf_ptr;
 	u8 packet_buf[AF_PACKET_SIZE];
@@ -169,23 +169,23 @@ struct af9035 {
 	unsigned vpkts;
 	bool field, previous_field;
 	/* buffer being filled; filling_ok if it got the field from its start */
-	struct af9035_buf *filling;
+	struct dxgrab_buf *filling;
 	bool filling_ok;
 	/* video packets missing in the buffer being filled */
 	unsigned filling_missing;
 };
 
-static int af9035_start(struct af9035 *af9035);
-static void af9035_stop(struct af9035 *af9035);
-static int af9035_sleep(struct af9035 *af9035);
-static void get_buf_frame(struct af9035 *af9035);
+static int dxgrab_start(struct dxgrab *dx);
+static void dxgrab_stop(struct dxgrab *dx);
+static int af9035_sleep(struct dxgrab *dx);
+static void get_buf_frame(struct dxgrab *dx);
 
 /* =========================== FROM dvb_usb_urb.c =========================== */
 
-static int af9035_rw(struct af9035 *af9035, u8 *wbuf, u16 wlen,
+static int af9035_rw(struct dxgrab *dx, u8 *wbuf, u16 wlen,
 		     u8 *rbuf, u16 rlen)
 {
-	struct usb_device *udev = interface_to_usbdev(af9035->intf);
+	struct usb_device *udev = interface_to_usbdev(dx->intf);
         int ret, actual_length;
 
         if (!wbuf || !wlen) {
@@ -251,7 +251,7 @@ static u16 af9035_checksum(const u8 *buf, size_t len)
 	return checksum;
 }
 
-static int af9035_ctrl_msg(struct af9035 *state, struct usb_req *req)
+static int af9035_ctrl_msg(struct dxgrab *state, struct usb_req *req)
 {
 #define REQ_HDR_LEN 4 /* send header size */
 #define ACK_HDR_LEN 3 /* rece header size */
@@ -330,7 +330,7 @@ exit:
 }
 
 /* write multiple registers */
-static int af9035_wr_regs(struct af9035 *state, u32 reg, const u8 *val, int len)
+static int af9035_wr_regs(struct dxgrab *state, u32 reg, const u8 *val, int len)
 {
 	struct usb_interface *intf = state->intf;
 	u8 wbuf[MAX_XFER_SIZE];
@@ -353,7 +353,7 @@ static int af9035_wr_regs(struct af9035 *state, u32 reg, const u8 *val, int len)
 	return af9035_ctrl_msg(state, &req);
 }
 
-static int af9035_wr_i2c(struct af9035 *state, u8 mbox, u8 bus, u8 addr,
+static int af9035_wr_i2c(struct dxgrab *state, u8 mbox, u8 bus, u8 addr,
 			 const u8 *val, int len)
 {
 	u8 buf[MAX_XFER_SIZE];
@@ -367,7 +367,7 @@ static int af9035_wr_i2c(struct af9035 *state, u8 mbox, u8 bus, u8 addr,
 	return af9035_ctrl_msg(state, &req);
 }
 
-static int af9035_rd_i2c(struct af9035 *state, u8 bus, u8 addr, u8 *val,
+static int af9035_rd_i2c(struct dxgrab *state, u8 bus, u8 addr, u8 *val,
 			 int len)
 {
 	u8 buf[] = { len, bus, addr << 1 };
@@ -387,29 +387,29 @@ static int af9035_rd_i2c(struct af9035 *state, u8 bus, u8 addr, u8 *val,
  * vendor driver does. Both must not be interleaved with other decoder
  * accesses, hence start_lock.
  */
-static int af9035_avf_write(struct af9035 *af9035, u16 reg, u16 val)
+static int avf_write(struct dxgrab *dx, u16 reg, u16 val)
 {
 	u8 buf[4];
 	int ret;
 
-	lockdep_assert_held(&af9035->start_lock);
+	lockdep_assert_held(&dx->start_lock);
 
 	put_unaligned_be16(reg, buf);
 	put_unaligned_be16(val, buf + 2);
-	ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, buf, sizeof(buf));
+	ret = af9035_wr_i2c(dx, 0, AVF_BUS, AVF_ADDR, buf, sizeof(buf));
 
 	return ret > 0 ? -EIO : ret;
 }
 
 /* write consecutive registers (the decoder increments the address) */
-static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
+static int avf_write_burst(struct dxgrab *dx, u16 reg,
 				  const u16 *vals, unsigned int n)
 {
 	/* 2 address bytes + data must fit into one I2C write request */
 	enum { MAX_WORDS = 24 };
 	u8 buf[2 + 2 * MAX_WORDS];
 
-	lockdep_assert_held(&af9035->start_lock);
+	lockdep_assert_held(&dx->start_lock);
 
 	while (n) {
 		unsigned int words = min(n, MAX_WORDS);
@@ -419,7 +419,7 @@ static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
 		for (unsigned int i = 0; i < words; i++)
 			put_unaligned_be16(vals[i], buf + 2 + 2 * i);
 
-		ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, buf,
+		ret = af9035_wr_i2c(dx, 0, AVF_BUS, AVF_ADDR, buf,
 				    2 + 2 * words);
 		if (ret)
 			return ret > 0 ? -EIO : ret;
@@ -462,26 +462,26 @@ static int avf_lut_c(unsigned int i)
 	return 35 * i - 48;
 }
 
-static int af9035_apply_picture(struct af9035 *af9035)
+static int dxgrab_apply_picture(struct dxgrab *dx)
 {
 	u16 y[AVF_LUT_SIZE], c[AVF_LUT_SIZE];
 	int ret;
 
 	for (unsigned int i = 0; i < AVF_LUT_SIZE; i++) {
 		/* contrast around black (64), brightness as an offset */
-		y[i] = clamp(64 + (avf_lut_y[i] - 64) * af9035->contrast / 128 +
-			     2 * af9035->brightness, 0, 0x3ff);
+		y[i] = clamp(64 + (avf_lut_y[i] - 64) * dx->contrast / 128 +
+			     2 * dx->brightness, 0, 0x3ff);
 		/* saturation around the chroma zero (512) */
-		c[i] = clamp(512 + (avf_lut_c(i) - 512) * af9035->saturation /
+		c[i] = clamp(512 + (avf_lut_c(i) - 512) * dx->saturation /
 			     128, 0, 0x3ff);
 	}
 
-	ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_Y, y, AVF_LUT_SIZE);
+	ret = avf_write_burst(dx, AVF_REG_LUT_Y, y, AVF_LUT_SIZE);
 	if (!ret)
-		ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_CB, c,
+		ret = avf_write_burst(dx, AVF_REG_LUT_CB, c,
 					     AVF_LUT_SIZE);
 	if (!ret)
-		ret = af9035_avf_write_burst(af9035, AVF_REG_LUT_CR, c,
+		ret = avf_write_burst(dx, AVF_REG_LUT_CR, c,
 					     AVF_LUT_SIZE);
 
 	return ret;
@@ -495,63 +495,63 @@ static int af9035_apply_picture(struct af9035 *af9035)
 #define AVF_REG_MCU		0x0003	/* 1: hold the 8051 (?) */
 #define AVF_REG_RAM(addr)	(0x8000 + ((addr) - 0x1000) / 2)
 
-static int af9035_write_blob(struct af9035 *af9035,
+static int af9035_write_blob(struct dxgrab *dx,
 			     const struct af9035_blob *blob, unsigned size);
 
 /* load the 8051 code to the decoder and start it, as the vendor driver does */
-static int af9035_avf_load_code(struct af9035 *af9035)
+static int avf_load_code(struct dxgrab *dx)
 {
 	int ret;
 
-	ret = af9035_avf_write(af9035, AVF_REG_MCU, 0x0001);
+	ret = avf_write(dx, AVF_REG_MCU, 0x0001);
 	if (!ret)
-		ret = af9035_write_blob(af9035, af9035_avf_code,
-					ARRAY_SIZE(af9035_avf_code));
+		ret = af9035_write_blob(dx, avf_code,
+					ARRAY_SIZE(avf_code));
 	/* 02 14 00 13 at 0x1000: ljmp 0x1400 (the startup code) */
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x1000), 0x1402);
+		ret = avf_write(dx, AVF_REG_RAM(0x1000), 0x1402);
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x1002), 0x1300);
+		ret = avf_write(dx, AVF_REG_RAM(0x1002), 0x1300);
 	/* the mailbox polled by its main loop */
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2fec), 0x0080);
+		ret = avf_write(dx, AVF_REG_RAM(0x2fec), 0x0080);
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2fe0), 0x0081);
+		ret = avf_write(dx, AVF_REG_RAM(0x2fe0), 0x0081);
 	/* variables used by an interrupt handler */
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2eda), 0x0000);
+		ret = avf_write(dx, AVF_REG_RAM(0x2eda), 0x0000);
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2ede), 0x0000);
+		ret = avf_write(dx, AVF_REG_RAM(0x2ede), 0x0000);
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_SYS, 0x0100);
+		ret = avf_write(dx, AVF_REG_SYS, 0x0100);
 
 	return ret;
 }
 
-static int af9035_apply_volume(struct af9035 *af9035)
+static int dxgrab_apply_volume(struct dxgrab *dx)
 {
-	int ret = af9035_avf_write(af9035, AVF_REG_VOLUME, af9035->volume);
+	int ret = avf_write(dx, AVF_REG_VOLUME, dx->volume);
 
 	if (!ret)
-		ret = af9035_avf_write(af9035, AVF_REG_AUDIO,
-				       af9035->audio_on ? AVF_AUDIO_ON : 0);
+		ret = avf_write(dx, AVF_REG_AUDIO,
+				       dx->audio_on ? AVF_AUDIO_ON : 0);
 
 	return ret;
 }
 
-static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
+static int avf_read(struct dxgrab *dx, u16 reg, u16 *val)
 {
 	u8 addr[2], data[2];
 	int ret;
 
-	lockdep_assert_held(&af9035->start_lock);
+	lockdep_assert_held(&dx->start_lock);
 
 	put_unaligned_be16(reg, addr);
-	ret = af9035_wr_i2c(af9035, 0, AVF_BUS, AVF_ADDR, addr, sizeof(addr));
+	ret = af9035_wr_i2c(dx, 0, AVF_BUS, AVF_ADDR, addr, sizeof(addr));
 	if (ret)
 		return ret < 0 ? ret : -EIO;
 
-	ret = af9035_rd_i2c(af9035, AVF_BUS, AVF_ADDR, data, sizeof(data));
+	ret = af9035_rd_i2c(dx, AVF_BUS, AVF_ADDR, data, sizeof(data));
 	if (ret)
 		return ret < 0 ? ret : -EIO;
 
@@ -561,7 +561,7 @@ static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
 }
 
 /* read multiple registers */
-static int af9035_rd_regs(struct af9035 *state, u32 reg, u8 *val, int len)
+static int af9035_rd_regs(struct dxgrab *state, u32 reg, u8 *val, int len)
 {
 	u8 wbuf[] = { len, 2, 0, 0, (reg >> 8) & 0xff, reg & 0xff };
 	u8 mbox = (reg >> 16) & 0xff;
@@ -571,18 +571,18 @@ static int af9035_rd_regs(struct af9035 *state, u32 reg, u8 *val, int len)
 }
 
 /* write single register */
-static int af9035_wr_reg(struct af9035 *state, u32 reg, u8 val)
+static int af9035_wr_reg(struct dxgrab *state, u32 reg, u8 val)
 {
 	return af9035_wr_regs(state, reg, &val, 1);
 }
 
 /* read single register */
-static int af9035_rd_reg(struct af9035 *state, u32 reg, u8 *val)
+static int af9035_rd_reg(struct dxgrab *state, u32 reg, u8 *val)
 {
 	return af9035_rd_regs(state, reg, val, 1);
 }
 
-static int af9035_write_blob(struct af9035 *af9035,
+static int af9035_write_blob(struct dxgrab *dx,
 			     const struct af9035_blob *blob, unsigned size)
 {
 	unsigned i;
@@ -590,19 +590,19 @@ static int af9035_write_blob(struct af9035 *af9035,
 
 	for (i = 0; i < size; i++) {
 		if (blob[i].type == 0) {
-			ret = af9035_wr_regs(af9035, blob[i].reg, blob[i].data,
+			ret = af9035_wr_regs(dx, blob[i].reg, blob[i].data,
 						 blob[i].len);
 			if (ret) {
-				dev_err(&af9035->intf->dev,
+				dev_err(&dx->intf->dev,
 					"%uth blob failed\n", i);
 				return ret;
 			}
 		} else {
-			ret = af9035_wr_i2c(af9035, 0, blob[i].bus,
+			ret = af9035_wr_i2c(dx, 0, blob[i].bus,
 					    blob[i].addr, blob[i].data,
 					    blob[i].len);
 			if (ret) {
-				dev_err(&af9035->intf->dev,
+				dev_err(&dx->intf->dev,
 					"%uth blob failed\n", i);
 				return ret;
 			}
@@ -612,7 +612,7 @@ static int af9035_write_blob(struct af9035 *af9035,
 	return 0;
 }
 
-static int af9035_identify_state(struct af9035 *state)
+static int af9035_identify_state(struct dxgrab *state)
 {
 	struct usb_interface *intf = state->intf;
 	int ret;
@@ -652,7 +652,7 @@ err:
 	return ret;
 }
 
-static int af9035_download_firmware_old(struct af9035 *state,
+static int af9035_download_firmware_old(struct dxgrab *state,
 					const struct firmware *fw)
 {
 	struct usb_interface *intf = state->intf;
@@ -737,7 +737,7 @@ err:
 	return ret;
 }
 
-static int af9035_download_firmware(struct af9035 *state,
+static int af9035_download_firmware(struct dxgrab *state,
 				    const struct firmware *fw)
 {
 	struct usb_interface *intf = state->intf;
@@ -784,18 +784,18 @@ err:
 
 /* =========================== V4L =========================== */
 
-static unsigned af9035_image_size(enum v4l2_field field)
+static unsigned dxgrab_image_size(enum v4l2_field field)
 {
 	return field == V4L2_FIELD_ALTERNATE ? AF_FIELD_SIZE : AF_FRAME_SIZE;
 }
 
-static int af9035_queue_setup(struct vb2_queue *vq,
+static int dxgrab_queue_setup(struct vb2_queue *vq,
 			     unsigned int *nbuffers,
 			     unsigned int *nplanes, unsigned int sizes[],
 			     struct device *alloc_devs[])
 {
-	struct af9035 *af9035 = vb2_get_drv_priv(vq);
-	unsigned size = af9035_image_size(af9035->field_mode);
+	struct dxgrab *dx = vb2_get_drv_priv(vq);
+	unsigned size = dxgrab_image_size(dx->field_mode);
 
 	if (*nplanes)
 		return sizes[0] < size ? -EINVAL : 0;
@@ -806,113 +806,113 @@ static int af9035_queue_setup(struct vb2_queue *vq,
 	return 0;
 }
 
-static void af9035_buf_queue(struct vb2_buffer *vb)
+static void dxgrab_buf_queue(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	struct af9035 *af9035 = vb2_get_drv_priv(vb->vb2_queue);
-	struct af9035_buf *buf = container_of(vbuf, struct af9035_buf, vb);
+	struct dxgrab *dx = vb2_get_drv_priv(vb->vb2_queue);
+	struct dxgrab_buf *buf = container_of(vbuf, struct dxgrab_buf, vb);
 	unsigned long flags;
 
-	if (af9035->intf == NULL) {
+	if (dx->intf == NULL) {
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 		return;
 	}
 
-	spin_lock_irqsave(&af9035->buflock, flags);
-	list_add_tail(&buf->list, &af9035->bufs);
-	spin_unlock_irqrestore(&af9035->buflock, flags);
+	spin_lock_irqsave(&dx->buflock, flags);
+	list_add_tail(&buf->list, &dx->bufs);
+	spin_unlock_irqrestore(&dx->buflock, flags);
 }
 
-static void af9035_reclaim_buffers(struct af9035 *af9035,
+static void dxgrab_reclaim_buffers(struct dxgrab *dx,
 				   enum vb2_buffer_state state)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&af9035->buflock, flags);
-	af9035->cur_buf = af9035->cur_frame = NULL;
-	af9035->filling = NULL;
-	while (!list_empty(&af9035->bufs)) {
-		struct af9035_buf *buf = list_first_entry(&af9035->bufs,
-				struct af9035_buf, list);
+	spin_lock_irqsave(&dx->buflock, flags);
+	dx->cur_buf = dx->cur_frame = NULL;
+	dx->filling = NULL;
+	while (!list_empty(&dx->bufs)) {
+		struct dxgrab_buf *buf = list_first_entry(&dx->bufs,
+				struct dxgrab_buf, list);
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 		list_del(&buf->list);
 	}
-	spin_unlock_irqrestore(&af9035->buflock, flags);
+	spin_unlock_irqrestore(&dx->buflock, flags);
 }
 
-static void af9035_kill_urbs(struct af9035 *af9035)
+static void dxgrab_kill_urbs(struct dxgrab *dx)
 {
         for (unsigned i = 0; i < STREAM_BUFS; i++) {
-		if (!af9035->urbs_submitted[i])
+		if (!dx->urbs_submitted[i])
 			continue;
-                usb_kill_urb(af9035->urbs[i]);
-		af9035->urbs_submitted[i] = false;
+                usb_kill_urb(dx->urbs[i]);
+		dx->urbs_submitted[i] = false;
         }
 }
 
-static int af9035_submit_urbs(struct af9035 *af9035)
+static int dxgrab_submit_urbs(struct dxgrab *dx)
 {
 	int ret;
 
         for (unsigned i = 0; i < STREAM_BUFS; i++) {
-                ret = usb_submit_urb(af9035->urbs[i], GFP_KERNEL);
+                ret = usb_submit_urb(dx->urbs[i], GFP_KERNEL);
                 if (ret) {
-                        dev_err(&af9035->intf->dev,
+                        dev_err(&dx->intf->dev,
                                         "%s: could not submit urb no. %d - get them all back\n",
                                         __func__, i);
-                        af9035_kill_urbs(af9035);
+                        dxgrab_kill_urbs(dx);
                         return ret;
                 }
-		af9035->urbs_submitted[i] = true;
+		dx->urbs_submitted[i] = true;
         }
 
 	return 0;
 }
 
-static int af9035_start_streaming(struct vb2_queue *vq, unsigned int count)
+static int dxgrab_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
-	struct af9035 *af9035 = vb2_get_drv_priv(vq);
+	struct dxgrab *dx = vb2_get_drv_priv(vq);
 	int ret;
 
-	ret = af9035_start(af9035);
+	ret = dxgrab_start(dx);
 	if (ret)
 		goto err;
 
-	atomic_set(&af9035->video_stream, 1);
+	atomic_set(&dx->video_stream, 1);
 
 	return 0;
 err:
-	af9035_reclaim_buffers(af9035, VB2_BUF_STATE_QUEUED);
+	dxgrab_reclaim_buffers(dx, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
-static void af9035_stop_streaming(struct vb2_queue *vq)
+static void dxgrab_stop_streaming(struct vb2_queue *vq)
 {
-	struct af9035 *af9035 = vb2_get_drv_priv(vq);
+	struct dxgrab *dx = vb2_get_drv_priv(vq);
 
-	atomic_set(&af9035->video_stream, 0);
-	af9035_stop(af9035);
-	af9035_reclaim_buffers(af9035, VB2_BUF_STATE_ERROR);
+	atomic_set(&dx->video_stream, 0);
+	dxgrab_stop(dx);
+	dxgrab_reclaim_buffers(dx, VB2_BUF_STATE_ERROR);
 }
 
-static const struct vb2_ops af9035_vb2_ops = {
-	.queue_setup = af9035_queue_setup,
-	.buf_queue = af9035_buf_queue,
-	.start_streaming = af9035_start_streaming,
-	.stop_streaming = af9035_stop_streaming,
+static const struct vb2_ops dxgrab_vb2_ops = {
+	.queue_setup = dxgrab_queue_setup,
+	.buf_queue = dxgrab_buf_queue,
+	.start_streaming = dxgrab_start_streaming,
+	.stop_streaming = dxgrab_stop_streaming,
 };
 
-static void af9035_release(struct v4l2_device *v4l2_dev)
+static void dxgrab_release(struct v4l2_device *v4l2_dev)
 {
-	struct af9035 *af9035 = container_of(v4l2_dev, struct af9035, v4l2_dev);
+	struct dxgrab *dx = container_of(v4l2_dev, struct dxgrab, v4l2_dev);
 
-	v4l2_device_unregister(&af9035->v4l2_dev);
-	v4l2_ctrl_handler_free(&af9035->ctrl_handler);
+	v4l2_device_unregister(&dx->v4l2_dev);
+	v4l2_ctrl_handler_free(&dx->ctrl_handler);
 	pr_info("%s: FREE\n", __func__);
-	kfree(af9035);
+	kfree(dx);
 }
 
-static const struct v4l2_file_operations af9035_fops = {
+static const struct v4l2_file_operations dxgrab_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
@@ -921,10 +921,10 @@ static const struct v4l2_file_operations af9035_fops = {
 	.poll = vb2_fop_poll,
 };
 
-static int af9035_querycap(struct file *file, void *priv,
+static int dxgrab_querycap(struct file *file, void *priv,
 			   struct v4l2_capability *cap)
 {
-        struct af9035 *dev = video_drvdata(file);
+        struct dxgrab *dev = video_drvdata(file);
 
         strscpy(cap->driver, KBUILD_MODNAME, sizeof(cap->driver));
         strscpy(cap->card, "Dexatek USB video grabber", sizeof(cap->card));
@@ -939,23 +939,23 @@ static int af9035_querycap(struct file *file, void *priv,
  * decoder still sends fields, but tens of lines are missing in each of them
  * (and with a signal, almost none). Returns -ENODATA when not streaming.
  */
-static int af9035_has_signal(struct af9035 *af9035)
+static int dxgrab_has_signal(struct dxgrab *dx)
 {
-	unsigned long last = READ_ONCE(af9035->last_field);
+	unsigned long last = READ_ONCE(dx->last_field);
 
-	if (!READ_ONCE(af9035->running) || !last)
+	if (!READ_ONCE(dx->running) || !last)
 		return -ENODATA;
 
 	if (time_after(jiffies, last + msecs_to_jiffies(200)))
 		return 0;
 
-	return READ_ONCE(af9035->signal);
+	return READ_ONCE(dx->signal);
 }
 
-static int af9035_enum_input(struct file *file, void *priv,
+static int dxgrab_enum_input(struct file *file, void *priv,
 			     struct v4l2_input *i)
 {
-        struct af9035 *dev = video_drvdata(file);
+        struct dxgrab *dev = video_drvdata(file);
 
 	if (i->index > 0)
 		return -EINVAL;
@@ -963,13 +963,13 @@ static int af9035_enum_input(struct file *file, void *priv,
 	strscpy(i->name, "Composite", sizeof(i->name));
         i->type = V4L2_INPUT_TYPE_CAMERA;
         i->std = dev->vdev.tvnorms;
-	if (!af9035_has_signal(dev))
+	if (!dxgrab_has_signal(dev))
 		i->status = V4L2_IN_ST_NO_SIGNAL;
 
         return 0;
 }
 
-static int af9035_enum_fmt_vid_cap(struct file *file, void  *priv,
+static int dxgrab_enum_fmt_vid_cap(struct file *file, void  *priv,
 				   struct v4l2_fmtdesc *f)
 {
         if (f->index > 0)
@@ -980,7 +980,7 @@ static int af9035_enum_fmt_vid_cap(struct file *file, void  *priv,
         return 0;
 }
 
-static void af9035_fill_fmt(struct v4l2_pix_format *pix,
+static void dxgrab_fill_fmt(struct v4l2_pix_format *pix,
 			    enum v4l2_field field)
 {
 	pix->width = 720;
@@ -996,17 +996,17 @@ static void af9035_fill_fmt(struct v4l2_pix_format *pix,
 	pix->xfer_func = V4L2_XFER_FUNC_709;
 }
 
-static int af9035_g_fmt_vid_cap(struct file *file, void *priv,
+static int dxgrab_g_fmt_vid_cap(struct file *file, void *priv,
 				struct v4l2_format *f)
 {
-	struct af9035 *af9035 = video_drvdata(file);
+	struct dxgrab *dx = video_drvdata(file);
 
-	af9035_fill_fmt(&f->fmt.pix, af9035->field_mode);
+	dxgrab_fill_fmt(&f->fmt.pix, dx->field_mode);
 
 	return 0;
 }
 
-static int af9035_try_fmt_vid_cap(struct file *file, void *priv,
+static int dxgrab_try_fmt_vid_cap(struct file *file, void *priv,
 				  struct v4l2_format *f)
 {
 	struct v4l2_pix_format *pix = &f->fmt.pix;
@@ -1014,32 +1014,32 @@ static int af9035_try_fmt_vid_cap(struct file *file, void *priv,
 		(pix->field == V4L2_FIELD_ANY && pix->height &&
 		 pix->height <= 576 / 2);
 
-	af9035_fill_fmt(pix, alternate ? V4L2_FIELD_ALTERNATE :
+	dxgrab_fill_fmt(pix, alternate ? V4L2_FIELD_ALTERNATE :
 			V4L2_FIELD_INTERLACED);
 
 	return 0;
 }
 
-static int af9035_s_fmt_vid_cap(struct file *file, void *priv,
+static int dxgrab_s_fmt_vid_cap(struct file *file, void *priv,
 				struct v4l2_format *f)
 {
-	struct af9035 *af9035 = video_drvdata(file);
+	struct dxgrab *dx = video_drvdata(file);
 
-	af9035_try_fmt_vid_cap(file, priv, f);
+	dxgrab_try_fmt_vid_cap(file, priv, f);
 
-	if (vb2_is_busy(&af9035->vb2q))
-		return f->fmt.pix.field == af9035->field_mode ? 0 : -EBUSY;
+	if (vb2_is_busy(&dx->vb2q))
+		return f->fmt.pix.field == dx->field_mode ? 0 : -EBUSY;
 
-	af9035->field_mode = f->fmt.pix.field;
+	dx->field_mode = f->fmt.pix.field;
 
 	return 0;
 }
 
 /* 25 frames/s, or 50 fields/s in the alternate mode; it cannot be changed */
-static int af9035_g_parm(struct file *file, void *priv,
+static int dxgrab_g_parm(struct file *file, void *priv,
 			 struct v4l2_streamparm *parm)
 {
-	struct af9035 *af9035 = video_drvdata(file);
+	struct dxgrab *dx = video_drvdata(file);
 	struct v4l2_captureparm *cp = &parm->parm.capture;
 
 	if (parm->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -1049,70 +1049,70 @@ static int af9035_g_parm(struct file *file, void *priv,
 	cp->capability = V4L2_CAP_TIMEPERFRAME;
 	cp->timeperframe.numerator = 1;
 	cp->timeperframe.denominator =
-		af9035->field_mode == V4L2_FIELD_ALTERNATE ? 50 : 25;
+		dx->field_mode == V4L2_FIELD_ALTERNATE ? 50 : 25;
 
 	return 0;
 }
 
-static int af9035_g_std(struct file *file, void *priv, v4l2_std_id *norm)
+static int dxgrab_g_std(struct file *file, void *priv, v4l2_std_id *norm)
 {
 	*norm = V4L2_STD_625_50;
 
 	return 0;
 }
 
-static int af9035_s_std(struct file *file, void *priv, v4l2_std_id norm)
+static int dxgrab_s_std(struct file *file, void *priv, v4l2_std_id norm)
 {
 	/* the core already masked norm with tvnorms and rejected the rest */
 	return 0;
 }
 
-static int af9035_g_input(struct file *file, void *priv, unsigned int *i)
+static int dxgrab_g_input(struct file *file, void *priv, unsigned int *i)
 {
 	*i = 0;
 	return 0;
 }
 
-static int af9035_s_input(struct file *file, void *priv, unsigned int i)
+static int dxgrab_s_input(struct file *file, void *priv, unsigned int i)
 {
 	return i ? -EINVAL : 0;
 }
 
-static int af9035_log_status(struct file *file, void *priv)
+static int dxgrab_log_status(struct file *file, void *priv)
 {
-	struct af9035 *af9035 = video_drvdata(file);
-	typeof(af9035->stats) *st = &af9035->stats;
+	struct dxgrab *dx = video_drvdata(file);
+	typeof(dx->stats) *st = &dx->stats;
 
-	mutex_lock(&af9035->start_lock);
-	if (!af9035->intf) {
-		mutex_unlock(&af9035->start_lock);
+	mutex_lock(&dx->start_lock);
+	if (!dx->intf) {
+		mutex_unlock(&dx->start_lock);
 		return -ENODEV;
 	}
 
-	v4l2_info(&af9035->v4l2_dev, "streaming: %u user(s)\n",
-		  af9035->running);
-	if (af9035->running) {
-		if (af9035->last_field)
-			v4l2_info(&af9035->v4l2_dev, "last field: %u ms ago\n",
-				  jiffies_to_msecs(jiffies - af9035->last_field));
+	v4l2_info(&dx->v4l2_dev, "streaming: %u user(s)\n",
+		  dx->running);
+	if (dx->running) {
+		if (dx->last_field)
+			v4l2_info(&dx->v4l2_dev, "last field: %u ms ago\n",
+				  jiffies_to_msecs(jiffies - dx->last_field));
 		else
-			v4l2_info(&af9035->v4l2_dev, "last field: none yet\n");
-		v4l2_info(&af9035->v4l2_dev, "signal: %s (bad fields %.4x)\n",
-			  af9035_has_signal(af9035) > 0 ? "yes" : "no",
-			  af9035->bad_fields);
-		v4l2_info(&af9035->v4l2_dev,
+			v4l2_info(&dx->v4l2_dev, "last field: none yet\n");
+		v4l2_info(&dx->v4l2_dev, "signal: %s (bad fields %.4x)\n",
+			  dxgrab_has_signal(dx) > 0 ? "yes" : "no",
+			  dx->bad_fields);
+		v4l2_info(&dx->v4l2_dev,
 			  "decoder ancillary data: %*ph (%u changes)\n",
-			  (int)sizeof(af9035->anc), af9035->anc,
-			  af9035->anc_changes);
+			  (int)sizeof(dx->anc), dx->anc,
+			  dx->anc_changes);
 	}
-	mutex_unlock(&af9035->start_lock);
+	mutex_unlock(&dx->start_lock);
 
-	v4l2_ctrl_handler_log_status(&af9035->ctrl_handler,
-				     af9035->v4l2_dev.name);
-	v4l2_info(&af9035->v4l2_dev,
+	v4l2_ctrl_handler_log_status(&dx->ctrl_handler,
+				     dx->v4l2_dev.name);
+	v4l2_info(&dx->v4l2_dev,
 		  "buffers: %u done, %u with errors, %u fields without a buffer\n",
 		  st->fields, st->error_bufs, st->no_buf);
-	v4l2_info(&af9035->v4l2_dev,
+	v4l2_info(&dx->v4l2_dev,
 		  "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
 		  st->missing, st->lost_frames, st->resyncs, st->spliced,
 		  st->garbled, st->bad_hdr, st->bad_video);
@@ -1120,7 +1120,7 @@ static int af9035_log_status(struct file *file, void *priv)
 	return 0;
 }
 
-static int af9035_subscribe_event(struct v4l2_fh *fh,
+static int dxgrab_subscribe_event(struct v4l2_fh *fh,
 				  const struct v4l2_event_subscription *sub)
 {
 	if (sub->type == V4L2_EVENT_SOURCE_CHANGE)
@@ -1129,21 +1129,21 @@ static int af9035_subscribe_event(struct v4l2_fh *fh,
 	return v4l2_ctrl_subscribe_event(fh, sub);
 }
 
-static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
-	.vidioc_querycap = af9035_querycap,
-	.vidioc_enum_input = af9035_enum_input,
-	.vidioc_enum_fmt_vid_cap = af9035_enum_fmt_vid_cap,
-	.vidioc_g_fmt_vid_cap = af9035_g_fmt_vid_cap,
-	.vidioc_try_fmt_vid_cap = af9035_try_fmt_vid_cap,
-	.vidioc_s_fmt_vid_cap = af9035_s_fmt_vid_cap,
-	.vidioc_g_parm = af9035_g_parm,
-	.vidioc_s_parm = af9035_g_parm,
-	.vidioc_g_std = af9035_g_std,
-	.vidioc_s_std = af9035_s_std,
-	.vidioc_g_input = af9035_g_input,
-	.vidioc_s_input = af9035_s_input,
-	.vidioc_log_status = af9035_log_status,
-	.vidioc_subscribe_event = af9035_subscribe_event,
+static const struct v4l2_ioctl_ops dxgrab_ioctl_ops = {
+	.vidioc_querycap = dxgrab_querycap,
+	.vidioc_enum_input = dxgrab_enum_input,
+	.vidioc_enum_fmt_vid_cap = dxgrab_enum_fmt_vid_cap,
+	.vidioc_g_fmt_vid_cap = dxgrab_g_fmt_vid_cap,
+	.vidioc_try_fmt_vid_cap = dxgrab_try_fmt_vid_cap,
+	.vidioc_s_fmt_vid_cap = dxgrab_s_fmt_vid_cap,
+	.vidioc_g_parm = dxgrab_g_parm,
+	.vidioc_s_parm = dxgrab_g_parm,
+	.vidioc_g_std = dxgrab_g_std,
+	.vidioc_s_std = dxgrab_s_std,
+	.vidioc_g_input = dxgrab_g_input,
+	.vidioc_s_input = dxgrab_s_input,
+	.vidioc_log_status = dxgrab_log_status,
+	.vidioc_subscribe_event = dxgrab_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
@@ -1157,112 +1157,112 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
-static int af9035_s_ctrl(struct v4l2_ctrl *ctrl)
+static int dxgrab_s_ctrl(struct v4l2_ctrl *ctrl)
 {
-	struct af9035 *af9035 = container_of(ctrl->handler, struct af9035,
+	struct dxgrab *dx = container_of(ctrl->handler, struct dxgrab,
 					     ctrl_handler);
 	int ret = 0;
 
-	mutex_lock(&af9035->start_lock);
+	mutex_lock(&dx->start_lock);
 	switch (ctrl->id) {
 	case V4L2_CID_BRIGHTNESS:
-		af9035->brightness = ctrl->val;
+		dx->brightness = ctrl->val;
 		break;
 	case V4L2_CID_CONTRAST:
-		af9035->contrast = ctrl->val;
+		dx->contrast = ctrl->val;
 		break;
 	case V4L2_CID_SATURATION:
-		af9035->saturation = ctrl->val;
+		dx->saturation = ctrl->val;
 		break;
 	default:
 		ret = -EINVAL;
 		break;
 	}
 	/* otherwise applied on stream start */
-	if (!ret && af9035->running && af9035->intf)
-		ret = af9035_apply_picture(af9035);
-	mutex_unlock(&af9035->start_lock);
+	if (!ret && dx->running && dx->intf)
+		ret = dxgrab_apply_picture(dx);
+	mutex_unlock(&dx->start_lock);
 
 	return ret;
 }
 
-static const struct v4l2_ctrl_ops af9035_ctrl_ops = {
-	.s_ctrl = af9035_s_ctrl,
+static const struct v4l2_ctrl_ops dxgrab_ctrl_ops = {
+	.s_ctrl = dxgrab_s_ctrl,
 };
 
-static int af9035_ctrls_init(struct af9035 *af9035)
+static int dxgrab_ctrls_init(struct dxgrab *dx)
 {
-	struct v4l2_ctrl_handler *hdl = &af9035->ctrl_handler;
+	struct v4l2_ctrl_handler *hdl = &dx->ctrl_handler;
 
-	af9035->brightness = 0;
-	af9035->contrast = 128;
-	af9035->saturation = 128;
+	dx->brightness = 0;
+	dx->contrast = 128;
+	dx->saturation = 128;
 	/* the ALSA control is created later, but streaming may start sooner */
-	af9035->volume = AVF_VOLUME_DEFAULT;
-	af9035->audio_on = true;
+	dx->volume = AVF_VOLUME_DEFAULT;
+	dx->audio_on = true;
 
 	v4l2_ctrl_handler_init(hdl, 3);
-	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_BRIGHTNESS,
-			  -128, 127, 1, af9035->brightness);
-	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_CONTRAST,
-			  0, 255, 1, af9035->contrast);
-	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_SATURATION,
-			  0, 255, 1, af9035->saturation);
+	v4l2_ctrl_new_std(hdl, &dxgrab_ctrl_ops, V4L2_CID_BRIGHTNESS,
+			  -128, 127, 1, dx->brightness);
+	v4l2_ctrl_new_std(hdl, &dxgrab_ctrl_ops, V4L2_CID_CONTRAST,
+			  0, 255, 1, dx->contrast);
+	v4l2_ctrl_new_std(hdl, &dxgrab_ctrl_ops, V4L2_CID_SATURATION,
+			  0, 255, 1, dx->saturation);
 
 	return hdl->error;
 }
 
-static int af9035_video_init(struct af9035 *af9035)
+static int dxgrab_video_init(struct dxgrab *dx)
 {
-	struct usb_interface *intf = af9035->intf;
+	struct usb_interface *intf = dx->intf;
 	int ret;
 
-	atomic_set(&af9035->video_stream, 0);
-	af9035->field_mode = V4L2_FIELD_INTERLACED;
+	atomic_set(&dx->video_stream, 0);
+	dx->field_mode = V4L2_FIELD_INTERLACED;
 
 	/* videobuf2 structure */
-	af9035->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	af9035->vb2q.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
-	af9035->vb2q.drv_priv = af9035;
-	af9035->vb2q.buf_struct_size = sizeof(struct af9035_buf);
-	af9035->vb2q.ops = &af9035_vb2_ops;
-	af9035->vb2q.mem_ops = &vb2_vmalloc_memops;
-	af9035->vb2q.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	af9035->vb2q.lock = &af9035->vb2q_lock;
+	dx->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	dx->vb2q.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
+	dx->vb2q.drv_priv = dx;
+	dx->vb2q.buf_struct_size = sizeof(struct dxgrab_buf);
+	dx->vb2q.ops = &dxgrab_vb2_ops;
+	dx->vb2q.mem_ops = &vb2_vmalloc_memops;
+	dx->vb2q.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	dx->vb2q.lock = &dx->vb2q_lock;
 	/* 50 fields per second, give userspace some slack */
-	af9035->vb2q.min_reqbufs_allocation = 4;
-	ret = vb2_queue_init(&af9035->vb2q);
+	dx->vb2q.min_reqbufs_allocation = 4;
+	ret = vb2_queue_init(&dx->vb2q);
 	if (ret < 0) {
 		dev_err(&intf->dev, "Could not initialize videobuf2 queue\n");
 		goto err;
 	}
 
-	ret = af9035_ctrls_init(af9035);
+	ret = dxgrab_ctrls_init(dx);
 	if (ret) {
 		dev_err(&intf->dev, "Could not create controls\n");
 		goto err_ctrls;
 	}
 
-	af9035->v4l2_dev.release = af9035_release;
-	af9035->v4l2_dev.ctrl_handler = &af9035->ctrl_handler;
-	ret = v4l2_device_register(&intf->dev, &af9035->v4l2_dev);
+	dx->v4l2_dev.release = dxgrab_release;
+	dx->v4l2_dev.ctrl_handler = &dx->ctrl_handler;
+	ret = v4l2_device_register(&intf->dev, &dx->v4l2_dev);
 	if (ret < 0) {
 		dev_err(&intf->dev, "Could not register v4l2 device\n");
 		goto err_ctrls;
 	}
 
 	/* Video structure */
-	strscpy(af9035->vdev.name, KBUILD_MODNAME, sizeof(af9035->vdev.name));
-	af9035->vdev.v4l2_dev = &af9035->v4l2_dev;
-	af9035->vdev.release = video_device_release_empty;
-	af9035->vdev.fops = &af9035_fops;
-	af9035->vdev.ioctl_ops = &af9035_ioctl_ops;
-	af9035->vdev.tvnorms = V4L2_STD_625_50;
-	af9035->vdev.queue = &af9035->vb2q;
-	af9035->vdev.lock = &af9035->v4l2_lock;
-	af9035->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
-	video_set_drvdata(&af9035->vdev, af9035);
-	ret = video_register_device(&af9035->vdev, VFL_TYPE_VIDEO, -1);
+	strscpy(dx->vdev.name, KBUILD_MODNAME, sizeof(dx->vdev.name));
+	dx->vdev.v4l2_dev = &dx->v4l2_dev;
+	dx->vdev.release = video_device_release_empty;
+	dx->vdev.fops = &dxgrab_fops;
+	dx->vdev.ioctl_ops = &dxgrab_ioctl_ops;
+	dx->vdev.tvnorms = V4L2_STD_625_50;
+	dx->vdev.queue = &dx->vb2q;
+	dx->vdev.lock = &dx->v4l2_lock;
+	dx->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+	video_set_drvdata(&dx->vdev, dx);
+	ret = video_register_device(&dx->vdev, VFL_TYPE_VIDEO, -1);
 	if (ret < 0) {
 		dev_warn(&intf->dev, "Could not register video device\n");
 		goto err_v4l2;
@@ -1270,19 +1270,19 @@ static int af9035_video_init(struct af9035 *af9035)
 
 	return 0;
 err_v4l2:
-	v4l2_device_unregister(&af9035->v4l2_dev);
+	v4l2_device_unregister(&dx->v4l2_dev);
 err_ctrls:
-	v4l2_ctrl_handler_free(&af9035->ctrl_handler);
+	v4l2_ctrl_handler_free(&dx->ctrl_handler);
 err:
 	return ret;
 }
 
-static void af9035_video_free(struct af9035 *af9035)
+static void dxgrab_video_free(struct dxgrab *dx)
 {
-	vb2_video_unregister_device(&af9035->vdev);
-	v4l2_device_disconnect(&af9035->v4l2_dev);
+	vb2_video_unregister_device(&dx->vdev);
+	v4l2_device_disconnect(&dx->v4l2_dev);
 
-	v4l2_device_put(&af9035->v4l2_dev);
+	v4l2_device_put(&dx->v4l2_dev);
 }
 
 /* =========================== FRAME decode =========================== */
@@ -1388,7 +1388,7 @@ static bool header_ok(u32 val)
  * be missing) followed by another 0xfa. Returns the offset to skip to, or len
  * if nothing was found. Clears ->resync when found.
  */
-static unsigned resync_scan(struct af9035 *af9035, const u8 *data,
+static unsigned resync_scan(struct dxgrab *dx, const u8 *data,
 			    unsigned len)
 {
 	for (unsigned off = 0; off + 4 <= len; off++) {
@@ -1404,7 +1404,7 @@ static unsigned resync_scan(struct af9035 *af9035, const u8 *data,
 		    next >= len || data[next] != 0xfa)
 			continue;
 
-		af9035->resync = false;
+		dx->resync = false;
 		return off;
 	}
 
@@ -1429,30 +1429,30 @@ static bool header_is_second_next(u32 val, u32 next)
 }
 
 /* data were lost: drop the partial packet and find the boundaries again */
-static void demux_lost(struct af9035 *af9035)
+static void demux_lost(struct dxgrab *dx)
 {
-	af9035->packet_buf_ptr = 0;
-	if (!af9035->resync) {
-		af9035->resync = true;
-		af9035->resync_skipped = 0;
-		if (af9035->stats_armed)
-			af9035->stats.resyncs++;
+	dx->packet_buf_ptr = 0;
+	if (!dx->resync) {
+		dx->resync = true;
+		dx->resync_skipped = 0;
+		if (dx->stats_armed)
+			dx->stats.resyncs++;
 	}
 }
 
-static void copy_to_local(struct af9035 *af9035, const uint8_t *isoc_data,
+static void copy_to_local(struct dxgrab *dx, const uint8_t *isoc_data,
 			  unsigned to_copy)
 {
-	if (WARN_ON_ONCE(af9035->packet_buf_ptr + to_copy >
-			 sizeof(af9035->packet_buf)))
-		to_copy = sizeof(af9035->packet_buf) - af9035->packet_buf_ptr;
+	if (WARN_ON_ONCE(dx->packet_buf_ptr + to_copy >
+			 sizeof(dx->packet_buf)))
+		to_copy = sizeof(dx->packet_buf) - dx->packet_buf_ptr;
 
-	memmove(af9035->packet_buf + af9035->packet_buf_ptr, isoc_data,
+	memmove(dx->packet_buf + dx->packet_buf_ptr, isoc_data,
 		to_copy);
-	af9035->packet_buf_ptr += to_copy;
+	dx->packet_buf_ptr += to_copy;
 }
 
-static void write_audio(struct af9035 *chip, const uint8_t *data,
+static void write_audio(struct dxgrab *chip, const uint8_t *data,
 			unsigned size)
 {
         struct snd_pcm_substream *substream = chip->snd_substream;
@@ -1497,16 +1497,16 @@ static void write_audio(struct af9035 *chip, const uint8_t *data,
 	snd_pcm_stream_unlock_irqrestore(substream, flags);
 }
 
-static void end_of_field(struct af9035 *af9035);
+static void end_of_field(struct dxgrab *dx);
 
 /* offset of the packet at @pos (row * PKTS_PER_LINE + index) in the buffer */
-static unsigned video_offset(struct af9035 *af9035, unsigned field,
+static unsigned video_offset(struct dxgrab *dx, unsigned field,
 			     unsigned pos)
 {
 	unsigned row = pos / PKTS_PER_LINE, idx = pos % PKTS_PER_LINE;
 
 	/* weave: the top field (0) goes to even lines, the bottom to odd */
-	if (af9035->field_mode != V4L2_FIELD_ALTERNATE)
+	if (dx->field_mode != V4L2_FIELD_ALTERNATE)
 		row = row * 2 + field;
 
 	return row * LINE_BYTES + idx * VIDEO_PKT_SIZE;
@@ -1517,89 +1517,89 @@ static unsigned video_offset(struct af9035 *af9035, unsigned field,
  * sent). Count them and hide them by copying the same part of the line above,
  * so that neither stale data nor zeroes (green) show up.
  */
-static void missing_video(struct af9035 *af9035, unsigned from, unsigned to)
+static void missing_video(struct dxgrab *dx, unsigned from, unsigned to)
 {
-	unsigned field = af9035->field;
+	unsigned field = dx->field;
 
 	if (from >= to)
 		return;
 
-	af9035->field_missing += to - from;
+	dx->field_missing += to - from;
 
-	if (af9035->stats_armed) {
-		af9035->stats.missing += to - from;
-		dev_dbg_ratelimited(&af9035->intf->dev,
+	if (dx->stats_armed) {
+		dx->stats.missing += to - from;
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "missing video packets: field %u, line %u idx %u - line %u idx %u\n",
 				    field, from / PKTS_PER_LINE, from % PKTS_PER_LINE,
 				    (to - 1) / PKTS_PER_LINE,
 				    (to - 1) % PKTS_PER_LINE);
 	}
 
-	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame ||
-	    af9035->filling != af9035->cur_buf)
+	if (!atomic_read(&dx->video_stream) || !dx->cur_frame ||
+	    dx->filling != dx->cur_buf)
 		return;
 
-	af9035->filling_missing += to - from;
+	dx->filling_missing += to - from;
 
 	for (unsigned pos = max(from, PKTS_PER_LINE); pos < to; pos++)
-		memcpy(af9035->cur_frame + video_offset(af9035, field, pos),
-		       af9035->cur_frame +
-		       video_offset(af9035, field, pos - PKTS_PER_LINE),
+		memcpy(dx->cur_frame + video_offset(dx, field, pos),
+		       dx->cur_frame +
+		       video_offset(dx, field, pos - PKTS_PER_LINE),
 		       VIDEO_PKT_SIZE);
 }
 
-static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
+static void put_video(struct dxgrab *dx, u32 val, const u8 *data,
 		      unsigned size)
 {
 	unsigned field = HEADER_FIELD(val);
 	unsigned row = HEADER_LINE(val) - first_active_line(field);
 	unsigned idx = HEADER_PKT_IDX(val);
-	bool interlaced = af9035->field_mode != V4L2_FIELD_ALTERNATE;
+	bool interlaced = dx->field_mode != V4L2_FIELD_ALTERNATE;
 
 	BUILD_BUG_ON(FIELD_LINES * LINE_BYTES != AF_FIELD_SIZE);
 
 	if (size != VIDEO_PKT_SIZE || row >= FIELD_LINES ||
 	    idx >= PKTS_PER_LINE) {
-		if (af9035->stats_armed)
-			af9035->stats.bad_video++;
-		af9035->field_missing++;
-		dev_dbg_ratelimited(&af9035->intf->dev,
+		if (dx->stats_armed)
+			dx->stats.bad_video++;
+		dx->field_missing++;
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "%s: bad video packet val=%.8x\n",
 				    __func__, val);
 		return;
 	}
 
 	/* the VBI in between was lost (it is only ~1.2 ms long) */
-	if (af9035->vpkts && af9035->field != field) {
-		dev_dbg_ratelimited(&af9035->intf->dev,
+	if (dx->vpkts && dx->field != field) {
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "%s: field changed without VBI\n", __func__);
-		end_of_field(af9035);
+		end_of_field(dx);
 	}
 
-	if (!af9035->vpkts)
-		af9035->next_pos = 0;
-	af9035->vpkts++;
-	af9035->field = field;
+	if (!dx->vpkts)
+		dx->next_pos = 0;
+	dx->vpkts++;
+	dx->field = field;
 
-	if (atomic_read(&af9035->video_stream) && af9035->cur_frame &&
-	    af9035->filling != af9035->cur_buf) {
+	if (atomic_read(&dx->video_stream) && dx->cur_frame &&
+	    dx->filling != dx->cur_buf) {
 		/*
 		 * A fresh buffer is fine only if it gets the field (or the
 		 * frame, i.e. the top field when interlacing) from the start.
 		 */
-		af9035->filling = af9035->cur_buf;
-		af9035->filling_ok = !row && !idx && (!interlaced || !field);
-		af9035->filling_missing = 0;
+		dx->filling = dx->cur_buf;
+		dx->filling_ok = !row && !idx && (!interlaced || !field);
+		dx->filling_missing = 0;
 	}
 
-	missing_video(af9035, af9035->next_pos, row * PKTS_PER_LINE + idx);
-	af9035->next_pos = max(af9035->next_pos, row * PKTS_PER_LINE + idx + 1);
+	missing_video(dx, dx->next_pos, row * PKTS_PER_LINE + idx);
+	dx->next_pos = max(dx->next_pos, row * PKTS_PER_LINE + idx + 1);
 
-	if (!atomic_read(&af9035->video_stream) || !af9035->cur_frame)
+	if (!atomic_read(&dx->video_stream) || !dx->cur_frame)
 		return;
 
-	memcpy(af9035->cur_frame +
-	       video_offset(af9035, field, row * PKTS_PER_LINE + idx),
+	memcpy(dx->cur_frame +
+	       video_offset(dx, field, row * PKTS_PER_LINE + idx),
 	       data, size);
 }
 
@@ -1609,104 +1609,104 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
  * 8 of the last 16 fields were bad, back if at most 4 were. Notify userspace
  * of the changes.
  */
-static void af9035_update_signal(struct af9035 *af9035)
+static void dxgrab_update_signal(struct dxgrab *dx)
 {
 	static const struct v4l2_event ev = {
 		.type = V4L2_EVENT_SOURCE_CHANGE,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
 	};
-	unsigned int bad = hweight16(af9035->bad_fields);
-	bool signal = af9035->signal;
+	unsigned int bad = hweight16(dx->bad_fields);
+	bool signal = dx->signal;
 
 	if (signal && bad > 8)
 		signal = false;
 	else if (!signal && bad <= 4)
 		signal = true;
 
-	if (signal == af9035->signal)
+	if (signal == dx->signal)
 		return;
 
-	WRITE_ONCE(af9035->signal, signal);
-	dev_dbg(&af9035->intf->dev, "signal %s\n", signal ? "back" : "lost");
-	v4l2_event_queue(&af9035->vdev, &ev);
+	WRITE_ONCE(dx->signal, signal);
+	dev_dbg(&dx->intf->dev, "signal %s\n", signal ? "back" : "lost");
+	v4l2_event_queue(&dx->vdev, &ev);
 }
 
-static void end_of_field(struct af9035 *af9035)
+static void end_of_field(struct dxgrab *dx)
 {
-	struct af9035_buf *buf = af9035->cur_buf;
+	struct dxgrab_buf *buf = dx->cur_buf;
 	unsigned int sequence;
 
-	if (!af9035->vpkts)
+	if (!dx->vpkts)
 		return;
 
-	af9035->last_field = jiffies ?: 1;
+	dx->last_field = jiffies ?: 1;
 
 	/* the tail of the field is missing */
-	missing_video(af9035, af9035->next_pos, FIELD_LINES * PKTS_PER_LINE);
+	missing_video(dx, dx->next_pos, FIELD_LINES * PKTS_PER_LINE);
 
-	af9035->bad_fields <<= 1;
-	if (af9035->field_missing > 4 * PKTS_PER_LINE)
-		af9035->bad_fields |= 1;
-	af9035->field_missing = 0;
-	af9035_update_signal(af9035);
-	af9035->vpkts = 0;
-	af9035->stats_armed = true;
+	dx->bad_fields <<= 1;
+	if (dx->field_missing > 4 * PKTS_PER_LINE)
+		dx->bad_fields |= 1;
+	dx->field_missing = 0;
+	dxgrab_update_signal(dx);
+	dx->vpkts = 0;
+	dx->stats_armed = true;
 
-	if (!atomic_read(&af9035->video_stream))
+	if (!atomic_read(&dx->video_stream))
 		return;
 
 	/*
 	 * Count frames even when there is no buffer, so that userspace can see
 	 * the drops. Both fields of a frame share the number.
 	 */
-	sequence = af9035->sequence;
-	if (af9035->field)
-		af9035->sequence++;
+	sequence = dx->sequence;
+	if (dx->field)
+		dx->sequence++;
 
 	if (!buf) {
-		af9035->stats.no_buf++;
-		dev_dbg_ratelimited(&af9035->intf->dev,
+		dx->stats.no_buf++;
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "%s: NO BUF, dropped field\n", __func__);
 		return;
 	}
 
-	if (af9035->previous_field == af9035->field)
-		dev_dbg(&af9035->intf->dev, "%s: same field twice (%u)\n",
-			__func__, af9035->field);
-	af9035->previous_field = af9035->field;
+	if (dx->previous_field == dx->field)
+		dev_dbg(&dx->intf->dev, "%s: same field twice (%u)\n",
+			__func__, dx->field);
+	dx->previous_field = dx->field;
 
-	if (af9035->field_mode == V4L2_FIELD_ALTERNATE) {
-		buf->vb.field = af9035->field ? V4L2_FIELD_BOTTOM :
+	if (dx->field_mode == V4L2_FIELD_ALTERNATE) {
+		buf->vb.field = dx->field ? V4L2_FIELD_BOTTOM :
 			V4L2_FIELD_TOP;
 	} else {
 		/* top field done, the bottom one goes to the same buffer */
-		if (!af9035->field)
+		if (!dx->field)
 			return;
 		buf->vb.field = V4L2_FIELD_INTERLACED;
 	}
 	buf->vb.sequence = sequence;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
 	vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
-			      af9035_image_size(af9035->field_mode));
-	af9035->stats.fields++;
+			      dxgrab_image_size(dx->field_mode));
+	dx->stats.fields++;
 	/*
 	 * Hiding a few missing packets is fine (the device sometimes drops 13
 	 * of them, i.e. less than 2 lines), but not more than 4 lines (e.g.
 	 * while the decoder locks after a stream start).
 	 */
-	if (af9035->filling == buf && af9035->filling_ok &&
-	    af9035->filling_missing <= 4 * PKTS_PER_LINE) {
+	if (dx->filling == buf && dx->filling_ok &&
+	    dx->filling_missing <= 4 * PKTS_PER_LINE) {
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	} else {
-		af9035->stats.error_bufs++;
+		dx->stats.error_bufs++;
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
 	list_del(&buf->list);
-	af9035->filling = NULL;
-	get_buf_frame(af9035);
+	dx->filling = NULL;
+	get_buf_frame(dx);
 }
 
-static void demux_one(struct af9035 *af9035,
+static void demux_one(struct dxgrab *dx,
 		      const struct af9035_packet *pkt)
 {
 	u32 val = be32_to_cpu(pkt->val);
@@ -1714,76 +1714,76 @@ static void demux_one(struct af9035 *af9035,
 
 	switch (HEADER_TYPE(val)) {
 	case TYPE_VIDEO:
-		put_video(af9035, val, pkt->data, to_read);
+		put_video(dx, val, pkt->data, to_read);
 		break;
 	case TYPE_VBI:
 		/* the first VBI line after active video ends the field */
-		end_of_field(af9035);
+		end_of_field(dx);
 		break;
 	case TYPE_AUDIO:
-		if (atomic_read(&af9035->snd_stream))
-			write_audio(af9035, pkt->data, to_read);
+		if (atomic_read(&dx->snd_stream))
+			write_audio(dx, pkt->data, to_read);
 		break;
 	case TYPE_ANC:
 		/* 00 ff ff, DID, DBN, DC, 4 user data words, checksum, filler */
 		if (!memcmp(pkt->data, "\x00\xff\xff", 3) &&
-		    memcmp(af9035->anc, &pkt->data[6], sizeof(af9035->anc))) {
-			memcpy(af9035->anc, &pkt->data[6], sizeof(af9035->anc));
-			af9035->anc_changes++;
+		    memcmp(dx->anc, &pkt->data[6], sizeof(dx->anc))) {
+			memcpy(dx->anc, &pkt->data[6], sizeof(dx->anc));
+			dx->anc_changes++;
 		}
 		break;
 	case TYPE_COUNTER:
 		break;
 	default:
-		dev_dbg_ratelimited(&af9035->intf->dev,
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "%s: unknown packet type val=%.8x\n",
 				    __func__, val);
 		break;
 	}
 }
 
-static unsigned demux_packet(struct af9035 *af9035,
+static unsigned demux_packet(struct dxgrab *dx,
 			     const uint8_t *isoc_data, uint32_t len)
 {
 	const struct af9035_packet *pkt;
-	unsigned to_read, had_in_buf = af9035->packet_buf_ptr, garbled = 0;
+	unsigned to_read, had_in_buf = dx->packet_buf_ptr, garbled = 0;
 	uint32_t val;
 
-	/*dev_dbg(&af9035->intf->dev, " off=%8zx len=%4u buf_ptr=%3u",
-		af9035->off, len, af9035->packet_buf_ptr);*/
+	/*dev_dbg(&dx->intf->dev, " off=%8zx len=%4u buf_ptr=%3u",
+		dx->off, len, dx->packet_buf_ptr);*/
 
-	if (af9035->packet_buf_ptr) {
+	if (dx->packet_buf_ptr) {
 		bool done = true;
-		pkt = (void *)af9035->packet_buf;
+		pkt = (void *)dx->packet_buf;
 
 		/* the header itself was split, complete it first */
-		if (af9035->packet_buf_ptr < sizeof(*pkt)) {
+		if (dx->packet_buf_ptr < sizeof(*pkt)) {
 			to_read = min_t(unsigned, len,
-					sizeof(*pkt) - af9035->packet_buf_ptr);
-			copy_to_local(af9035, isoc_data, to_read);
+					sizeof(*pkt) - dx->packet_buf_ptr);
+			copy_to_local(dx, isoc_data, to_read);
 			return to_read;
 		}
 
 		to_read = HEADER_SIZE(be32_to_cpu(pkt->val));
 		if (!header_ok(be32_to_cpu(pkt->val))) {
-			if (af9035->stats_armed)
-				af9035->stats.bad_hdr++;
-			dev_dbg_ratelimited(&af9035->intf->dev,
+			if (dx->stats_armed)
+				dx->stats.bad_hdr++;
+			dev_dbg_ratelimited(&dx->intf->dev,
 					    "BAD buffered header val=%.8x\n",
 					    be32_to_cpu(pkt->val));
 			/* drop it and resync on the current data */
-			demux_lost(af9035);
+			demux_lost(dx);
 			return 0;
 		}
 
-		to_read += sizeof(*pkt) - af9035->packet_buf_ptr;
+		to_read += sizeof(*pkt) - dx->packet_buf_ptr;
 
 		if (len < to_read) {
 			done = false;
 			to_read = len;
 		}
 
-		copy_to_local(af9035, isoc_data, to_read);
+		copy_to_local(dx, isoc_data, to_read);
 		if (!done)
 			return to_read;
 
@@ -1804,34 +1804,34 @@ static unsigned demux_packet(struct af9035 *af9035,
 			if (next + 4 <= len &&
 			    header_is_second_next(be32_to_cpu(pkt->val),
 				get_unaligned_be32(&isoc_data[next]))) {
-				if (af9035->stats_armed)
-					af9035->stats.garbled++;
-				dev_dbg_ratelimited(&af9035->intf->dev,
+				if (dx->stats_armed)
+					dx->stats.garbled++;
+				dev_dbg_ratelimited(&dx->intf->dev,
 						    "garbled header after val=%.8x skipped, %u so far\n",
 						    be32_to_cpu(pkt->val),
-						    af9035->stats.garbled);
+						    dx->stats.garbled);
 				garbled = AF_PACKET_SIZE;
 			} else {
-				if (af9035->stats_armed)
-					af9035->stats.spliced++;
-				dev_dbg_ratelimited(&af9035->intf->dev,
+				if (dx->stats_armed)
+					dx->stats.spliced++;
+				dev_dbg_ratelimited(&dx->intf->dev,
 						    "spliced packet val=%.8x dropped\n",
 						    be32_to_cpu(pkt->val));
-				demux_lost(af9035);
+				demux_lost(dx);
 				return to_read;
 			}
 		}
 
-		af9035->packet_buf_ptr = 0;
+		dx->packet_buf_ptr = 0;
 	} else {
-		if (af9035->resync) {
-			unsigned skip = resync_scan(af9035, isoc_data, len);
+		if (dx->resync) {
+			unsigned skip = resync_scan(dx, isoc_data, len);
 
-			af9035->resync_skipped += skip;
-			if (!af9035->resync)
-				dev_dbg_ratelimited(&af9035->intf->dev,
+			dx->resync_skipped += skip;
+			if (!dx->resync)
+				dev_dbg_ratelimited(&dx->intf->dev,
 						    "resynced, skipped %u bytes\n",
-						    af9035->resync_skipped);
+						    dx->resync_skipped);
 			if (skip)
 				return skip;
 		}
@@ -1839,7 +1839,7 @@ static unsigned demux_packet(struct af9035 *af9035,
 		pkt = (void *)isoc_data;
 
 		if (len < sizeof(*pkt)) {
-			copy_to_local(af9035, isoc_data, len);
+			copy_to_local(dx, isoc_data, len);
 			return len;
 		}
 	}
@@ -1848,17 +1848,17 @@ static unsigned demux_packet(struct af9035 *af9035,
 	to_read = HEADER_SIZE(val);
 	if (!header_ok(val)) {
 		/* data were lost, find the packet boundaries again */
-		if (af9035->stats_armed)
-			af9035->stats.bad_hdr++;
-		dev_dbg_ratelimited(&af9035->intf->dev, "BAD header val=%.8x\n",
+		if (dx->stats_armed)
+			dx->stats.bad_hdr++;
+		dev_dbg_ratelimited(&dx->intf->dev, "BAD header val=%.8x\n",
 				    val);
-		demux_lost(af9035);
+		demux_lost(dx);
 		/* (buffered headers were checked already, so this is fresh) */
 		return 0;
 	}
 
 	if (len < sizeof(*pkt) + to_read) {
-		copy_to_local(af9035, isoc_data, len);
+		copy_to_local(dx, isoc_data, len);
 		//pr_cont(" STRAY need=%zu\n", sizeof(*pkt) + to_read);
 		return len;
 	}
@@ -1868,9 +1868,9 @@ static unsigned demux_packet(struct af9035 *af9035,
 		if (HEADER_TYPE(val) == TYPE_COUNTER && to_read == 4 &&
 		    header_ok(get_unaligned_be32(pkt->data))) {
 			//pr_cont(" BAD -- retrying\n");
-			copy_to_local(af9035, pkt->data, 4);
+			copy_to_local(dx, pkt->data, 4);
 		} else
-			demux_one(af9035, pkt);
+			demux_one(dx, pkt);
 	}
 
 	/*pr_cont(" sub=%3u advancing=%3zu\n", had_in_buf,
@@ -1879,13 +1879,13 @@ static unsigned demux_packet(struct af9035 *af9035,
 	return sizeof(*pkt) + to_read - had_in_buf + garbled;
 }
 
-static bool af9035_output_to_frame(struct af9035 *af9035,
+static bool dxgrab_output_to_frame(struct dxgrab *dx,
 				   const u8 *data, unsigned len)
 {
 	unsigned size;
 
 	while (len) {
-		size = demux_packet(af9035, data, len);
+		size = demux_packet(dx, data, len);
 		data += size;
 		len -= size;
 	}
@@ -1895,7 +1895,7 @@ static bool af9035_output_to_frame(struct af9035 *af9035,
 
 /* =========================== ALSA =========================== */
 
-static const struct snd_pcm_hardware snd_af9035_digital_hw = {
+static const struct snd_pcm_hardware snd_dxgrab_digital_hw = {
 	.info = SNDRV_PCM_INFO_BATCH |
 		SNDRV_PCM_INFO_MMAP |
 		SNDRV_PCM_INFO_INTERLEAVED |
@@ -1914,29 +1914,29 @@ static const struct snd_pcm_hardware snd_af9035_digital_hw = {
 	.buffer_bytes_max = AUDIO_BUFFER,
 };
 
-static int snd_af9035_pcm_open(struct snd_pcm_substream *substream)
+static int snd_dxgrab_pcm_open(struct snd_pcm_substream *substream)
 {
-	struct af9035 *chip = snd_pcm_substream_chip(substream);
+	struct dxgrab *chip = snd_pcm_substream_chip(substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
 
 	chip->snd_substream = substream;
-	runtime->hw = snd_af9035_digital_hw;
+	runtime->hw = snd_dxgrab_digital_hw;
 
 	return 0;
 }
 
-static int snd_af9035_pcm_close(struct snd_pcm_substream *substream)
+static int snd_dxgrab_pcm_close(struct snd_pcm_substream *substream)
 {
-	struct af9035 *chip = snd_pcm_substream_chip(substream);
+	struct dxgrab *chip = snd_pcm_substream_chip(substream);
 
 	atomic_set(&chip->snd_stream, 0);
 
 	return 0;
 }
 
-static int snd_af9035_prepare(struct snd_pcm_substream *substream)
+static int snd_dxgrab_prepare(struct snd_pcm_substream *substream)
 {
-        struct af9035 *chip = snd_pcm_substream_chip(substream);
+        struct dxgrab *chip = snd_pcm_substream_chip(substream);
 
         chip->snd_buffer_pos = 0;
         chip->snd_period_pos = 0;
@@ -1944,26 +1944,26 @@ static int snd_af9035_prepare(struct snd_pcm_substream *substream)
         return 0;
 }
 
-static void snd_af9035_trigger(struct work_struct *work)
+static void snd_dxgrab_trigger(struct work_struct *work)
 {
-	struct af9035 *chip = container_of(work, struct af9035, snd_trigger);
+	struct dxgrab *chip = container_of(work, struct dxgrab, snd_trigger);
 	bool want = atomic_read(&chip->snd_stream);
 
 	if (!chip->snd || want == chip->snd_running)
 		return;
 
 	if (want) {
-		if (!af9035_start(chip))
+		if (!dxgrab_start(chip))
 			chip->snd_running = true;
 	} else {
-		af9035_stop(chip);
+		dxgrab_stop(chip);
 		chip->snd_running = false;
 	}
 }
 
-static int snd_af9035_card_trigger(struct snd_pcm_substream *substream, int cmd)
+static int snd_dxgrab_card_trigger(struct snd_pcm_substream *substream, int cmd)
 {
-	struct af9035 *chip = snd_pcm_substream_chip(substream);
+	struct dxgrab *chip = snd_pcm_substream_chip(substream);
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1985,29 +1985,29 @@ static int snd_af9035_card_trigger(struct snd_pcm_substream *substream, int cmd)
 	return 0;
 }
 
-static snd_pcm_uframes_t snd_af9035_pointer(struct snd_pcm_substream *substream)
+static snd_pcm_uframes_t snd_dxgrab_pointer(struct snd_pcm_substream *substream)
 {
-	struct af9035 *chip = snd_pcm_substream_chip(substream);
+	struct dxgrab *chip = snd_pcm_substream_chip(substream);
 
 	return chip->snd_buffer_pos;
 }
 
-static const struct snd_pcm_ops snd_af9035_pcm_ops = {
-	.open = snd_af9035_pcm_open,
-	.close = snd_af9035_pcm_close,
-	.prepare = snd_af9035_prepare,
-	.trigger = snd_af9035_card_trigger,
-	.pointer = snd_af9035_pointer,
+static const struct snd_pcm_ops snd_dxgrab_pcm_ops = {
+	.open = snd_dxgrab_pcm_open,
+	.close = snd_dxgrab_pcm_close,
+	.prepare = snd_dxgrab_prepare,
+	.trigger = snd_dxgrab_card_trigger,
+	.pointer = snd_dxgrab_pointer,
 };
 
-static void af9035_snd_private_free(struct snd_card *card)
+static void dxgrab_snd_private_free(struct snd_card *card)
 {
-	struct af9035 *af9035 = card->private_data;
+	struct dxgrab *dx = card->private_data;
 
-	v4l2_device_put(&af9035->v4l2_dev);
+	v4l2_device_put(&dx->v4l2_dev);
 }
 
-static int snd_af9035_volume_info(struct snd_kcontrol *kcontrol,
+static int snd_dxgrab_volume_info(struct snd_kcontrol *kcontrol,
 				  struct snd_ctl_elem_info *uinfo)
 {
 	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
@@ -2018,107 +2018,107 @@ static int snd_af9035_volume_info(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-static int snd_af9035_volume_get(struct snd_kcontrol *kcontrol,
+static int snd_dxgrab_volume_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *uval)
 {
-	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	struct dxgrab *dx = snd_kcontrol_chip(kcontrol);
 
-	uval->value.integer.value[0] = READ_ONCE(af9035->volume);
+	uval->value.integer.value[0] = READ_ONCE(dx->volume);
 
 	return 0;
 }
 
-static int snd_af9035_volume_put(struct snd_kcontrol *kcontrol,
+static int snd_dxgrab_volume_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *uval)
 {
-	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	struct dxgrab *dx = snd_kcontrol_chip(kcontrol);
 	long val = uval->value.integer.value[0];
 	int ret = 0, changed;
 
 	if (val < 0 || val > AVF_VOLUME_MAX)
 		return -EINVAL;
 
-	mutex_lock(&af9035->start_lock);
-	changed = af9035->volume != val;
-	af9035->volume = val;
+	mutex_lock(&dx->start_lock);
+	changed = dx->volume != val;
+	dx->volume = val;
 	/* otherwise applied on stream start */
-	if (changed && af9035->running && af9035->intf)
-		ret = af9035_apply_volume(af9035);
-	mutex_unlock(&af9035->start_lock);
+	if (changed && dx->running && dx->intf)
+		ret = dxgrab_apply_volume(dx);
+	mutex_unlock(&dx->start_lock);
 
 	return ret ?: changed;
 }
 
 /* linear gain: 0 = mute, 0x4000 = 0 dB, 0x8000 = +6.02 dB */
-static const DECLARE_TLV_DB_LINEAR(snd_af9035_volume_tlv, TLV_DB_GAIN_MUTE,
+static const DECLARE_TLV_DB_LINEAR(snd_dxgrab_volume_tlv, TLV_DB_GAIN_MUTE,
 				   602);
 
-static const struct snd_kcontrol_new snd_af9035_volume = {
+static const struct snd_kcontrol_new snd_dxgrab_volume = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 	.name = "Capture Volume",
 	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
 		  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
-	.info = snd_af9035_volume_info,
-	.get = snd_af9035_volume_get,
-	.put = snd_af9035_volume_put,
-	.tlv.p = snd_af9035_volume_tlv,
+	.info = snd_dxgrab_volume_info,
+	.get = snd_dxgrab_volume_get,
+	.put = snd_dxgrab_volume_put,
+	.tlv.p = snd_dxgrab_volume_tlv,
 };
 
-static int snd_af9035_switch_get(struct snd_kcontrol *kcontrol,
+static int snd_dxgrab_switch_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *uval)
 {
-	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	struct dxgrab *dx = snd_kcontrol_chip(kcontrol);
 
-	uval->value.integer.value[0] = READ_ONCE(af9035->audio_on);
+	uval->value.integer.value[0] = READ_ONCE(dx->audio_on);
 
 	return 0;
 }
 
-static int snd_af9035_switch_put(struct snd_kcontrol *kcontrol,
+static int snd_dxgrab_switch_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *uval)
 {
-	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	struct dxgrab *dx = snd_kcontrol_chip(kcontrol);
 	bool on = uval->value.integer.value[0];
 	int ret = 0, changed;
 
-	mutex_lock(&af9035->start_lock);
-	changed = af9035->audio_on != on;
-	af9035->audio_on = on;
+	mutex_lock(&dx->start_lock);
+	changed = dx->audio_on != on;
+	dx->audio_on = on;
 	/* otherwise applied on stream start */
-	if (changed && af9035->running && af9035->intf)
-		ret = af9035_apply_volume(af9035);
-	mutex_unlock(&af9035->start_lock);
+	if (changed && dx->running && dx->intf)
+		ret = dxgrab_apply_volume(dx);
+	mutex_unlock(&dx->start_lock);
 
 	return ret ?: changed;
 }
 
-static const struct snd_kcontrol_new snd_af9035_switch = {
+static const struct snd_kcontrol_new snd_dxgrab_switch = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 	.name = "Capture Switch",
 	.info = snd_ctl_boolean_mono_info,
-	.get = snd_af9035_switch_get,
-	.put = snd_af9035_switch_put,
+	.get = snd_dxgrab_switch_get,
+	.put = snd_dxgrab_switch_put,
 };
 
-static int af9035_audio_init(struct af9035 *af9035)
+static int dxgrab_audio_init(struct dxgrab *dx)
 {
-	struct usb_device *udev = interface_to_usbdev(af9035->intf);
+	struct usb_device *udev = interface_to_usbdev(dx->intf);
 	struct snd_card *card;
 	struct snd_pcm *pcm;
 	int ret;
 
-	INIT_WORK(&af9035->snd_trigger, snd_af9035_trigger);
-	atomic_set(&af9035->snd_stream, 0);
+	INIT_WORK(&dx->snd_trigger, snd_dxgrab_trigger);
+	atomic_set(&dx->snd_stream, 0);
 
-        ret = snd_card_new(&af9035->intf->dev, SNDRV_DEFAULT_IDX1, KBUILD_MODNAME,
+        ret = snd_card_new(&dx->intf->dev, SNDRV_DEFAULT_IDX1, KBUILD_MODNAME,
 			   THIS_MODULE, 0, &card);
         if (ret < 0)
                 return ret;
 
 	/* the card can outlive the video device, so hold a reference */
-	v4l2_device_get(&af9035->v4l2_dev);
-	card->private_data = af9035;
-	card->private_free = af9035_snd_private_free;
+	v4l2_device_get(&dx->v4l2_dev);
+	card->private_data = dx;
+	card->private_free = dxgrab_snd_private_free;
 
 	strscpy(card->driver, KBUILD_MODNAME, sizeof(card->driver));
 	strscpy(card->shortname, "Dexatek USB grabber", sizeof(card->shortname));
@@ -2126,9 +2126,9 @@ static int af9035_audio_init(struct af9035 *af9035)
 		 "Dexatek USB video grabber at bus %d device %d", udev->bus->busnum,
 		 udev->devnum);
 
-	snd_card_set_dev(card, &af9035->intf->dev);
+	snd_card_set_dev(card, &dx->intf->dev);
 
-	af9035->snd = card;
+	dx->snd = card;
 
 	ret = snd_pcm_new(card, "dxgrab audio", 0, 0, 1, &pcm);
 	if (ret < 0)
@@ -2136,12 +2136,12 @@ static int af9035_audio_init(struct af9035 *af9035)
 
 	strscpy(pcm->name, "Dexatek USB grabber audio", sizeof(pcm->name));
 	pcm->info_flags = 0;
-	pcm->private_data = af9035;
+	pcm->private_data = dx;
 
-	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &snd_af9035_pcm_ops);
-	ret = snd_ctl_add(card, snd_ctl_new1(&snd_af9035_volume, af9035));
+	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &snd_dxgrab_pcm_ops);
+	ret = snd_ctl_add(card, snd_ctl_new1(&snd_dxgrab_volume, dx));
 	if (!ret)
-		ret = snd_ctl_add(card, snd_ctl_new1(&snd_af9035_switch, af9035));
+		ret = snd_ctl_add(card, snd_ctl_new1(&snd_dxgrab_switch, dx));
 	if (ret < 0)
 		goto err;
 
@@ -2155,209 +2155,209 @@ static int af9035_audio_init(struct af9035 *af9035)
 	return 0;
 
 err:
-	af9035->snd = NULL;
+	dx->snd = NULL;
 	snd_card_free(card);
 
 	return ret;
 }
 
-static void af9035_audio_free(struct af9035 *af9035)
+static void dxgrab_audio_free(struct dxgrab *dx)
 {
-	struct snd_card *card = af9035->snd;
+	struct snd_card *card = dx->snd;
 
 	if (!card)
 		return;
 
 	/* stops running streams, so no new trigger works can be queued */
 	snd_card_disconnect(card);
-	flush_work(&af9035->snd_trigger);
+	flush_work(&dx->snd_trigger);
 
-	if (af9035->snd_running) {
-		af9035_stop(af9035);
-		af9035->snd_running = false;
+	if (dx->snd_running) {
+		dxgrab_stop(dx);
+		dx->snd_running = false;
 	}
 
-	af9035->snd = NULL;
+	dx->snd = NULL;
 	snd_card_free_when_closed(card);
 }
 
 /* =========================== DEV =========================== */
 
-static int af9035_start(struct af9035 *af9035)
+static int dxgrab_start(struct dxgrab *dx)
 {
 	int ret;
 
-	mutex_lock(&af9035->start_lock);
-	if (af9035->running++) {
-		mutex_unlock(&af9035->start_lock);
+	mutex_lock(&dx->start_lock);
+	if (dx->running++) {
+		mutex_unlock(&dx->start_lock);
 		return 0;
 	}
 
-	dev_dbg(&af9035->intf->dev, "%s\n", __func__);
+	dev_dbg(&dx->intf->dev, "%s\n", __func__);
 
-	af9035->packet_buf_ptr = 0;
+	dx->packet_buf_ptr = 0;
 	/* the stream may start in the middle of a packet */
-	af9035->resync = true;
-	af9035->resync_skipped = 0;
-	af9035->stats_armed = false;
-	memset(&af9035->stats, 0, sizeof(af9035->stats));
-	memset(af9035->anc, 0, sizeof(af9035->anc));
-	af9035->anc_changes = 0;
-	af9035->last_field = 0;
-	af9035->field_missing = 0;
-	af9035->bad_fields = 0;
-	af9035->signal = true;
-	af9035->sequence = 0;
-	af9035->vpkts = 0;
-	af9035->filling = NULL;
+	dx->resync = true;
+	dx->resync_skipped = 0;
+	dx->stats_armed = false;
+	memset(&dx->stats, 0, sizeof(dx->stats));
+	memset(dx->anc, 0, sizeof(dx->anc));
+	dx->anc_changes = 0;
+	dx->last_field = 0;
+	dx->field_missing = 0;
+	dx->bad_fields = 0;
+	dx->signal = true;
+	dx->sequence = 0;
+	dx->vpkts = 0;
+	dx->filling = NULL;
 
-	if (af9035->intf == NULL) {
+	if (dx->intf == NULL) {
 		ret = -ENODEV;
 		goto err;
 	}
 
 	/* the vendor driver reads the decoder ID after the first entry */
-	ret = af9035_write_blob(af9035, af9035_start_decoder, 1);
+	ret = af9035_write_blob(dx, dxgrab_start_decoder, 1);
 	if (!ret) {
 		u16 id;
 
-		ret = af9035_avf_read(af9035, AVF_REG_ID, &id);
+		ret = avf_read(dx, AVF_REG_ID, &id);
 		if (!ret && id != AVF_ID)
-			dev_warn(&af9035->intf->dev,
+			dev_warn(&dx->intf->dev,
 				 "unexpected video decoder ID %.4x\n", id);
 	}
 	if (!ret)
-		ret = af9035_write_blob(af9035, af9035_start_decoder + 1,
-					ARRAY_SIZE(af9035_start_decoder) - 1);
+		ret = af9035_write_blob(dx, dxgrab_start_decoder + 1,
+					ARRAY_SIZE(dxgrab_start_decoder) - 1);
 	if (!ret)
-		ret = af9035_avf_load_code(af9035);
+		ret = avf_load_code(dx);
 	if (!ret)
-		ret = af9035_write_blob(af9035, af9035_start_decoder_cont,
-					ARRAY_SIZE(af9035_start_decoder_cont));
+		ret = af9035_write_blob(dx, dxgrab_start_decoder_cont,
+					ARRAY_SIZE(dxgrab_start_decoder_cont));
 	if (!ret)
-		ret = af9035_write_blob(af9035, af9035_start_frame,
-					ARRAY_SIZE(af9035_start_frame));
+		ret = af9035_write_blob(dx, dxgrab_start_frame,
+					ARRAY_SIZE(dxgrab_start_frame));
 	if (ret) {
-		dev_err(&af9035->intf->dev, "%s: 1st blob failed\n", __func__);
+		dev_err(&dx->intf->dev, "%s: 1st blob failed\n", __func__);
 		goto err;
 	}
 
-	ret = af9035_submit_urbs(af9035);
+	ret = dxgrab_submit_urbs(dx);
 	if (ret) {
-		dev_err(&af9035->intf->dev, "%s: submit urbs failed\n",
+		dev_err(&dx->intf->dev, "%s: submit urbs failed\n",
 			__func__);
 		goto err;
 	}
 
-	ret = af9035_write_blob(af9035, af9035_start_decoder2,
-				ARRAY_SIZE(af9035_start_decoder2));
+	ret = af9035_write_blob(dx, dxgrab_start_decoder2,
+				ARRAY_SIZE(dxgrab_start_decoder2));
 	if (!ret)
-		ret = af9035_write_blob(af9035, af9035_start_stream,
-					ARRAY_SIZE(af9035_start_stream));
+		ret = af9035_write_blob(dx, dxgrab_start_stream,
+					ARRAY_SIZE(dxgrab_start_stream));
 	if (!ret)
-		ret = af9035_apply_picture(af9035);
+		ret = dxgrab_apply_picture(dx);
 	if (!ret)
-		ret = af9035_apply_volume(af9035);
+		ret = dxgrab_apply_volume(dx);
 	if (ret) {
-		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
+		dev_err(&dx->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
 	}
 
-	mutex_unlock(&af9035->start_lock);
+	mutex_unlock(&dx->start_lock);
 
 	return 0;
 err_urbs:
-	af9035_kill_urbs(af9035);
+	dxgrab_kill_urbs(dx);
 err:
-	af9035->running--;
-	mutex_unlock(&af9035->start_lock);
+	dx->running--;
+	mutex_unlock(&dx->start_lock);
 	return ret;
 }
 
-static void af9035_print_stats(struct af9035 *af9035)
+static void dxgrab_print_stats(struct dxgrab *dx)
 {
-	typeof(af9035->stats) *st = &af9035->stats;
+	typeof(dx->stats) *st = &dx->stats;
 
-	dev_dbg(&af9035->intf->dev,
+	dev_dbg(&dx->intf->dev,
 		 "buffers: %u done, %u with errors, %u fields without a buffer\n",
 		 st->fields, st->error_bufs, st->no_buf);
-	dev_dbg(&af9035->intf->dev,
+	dev_dbg(&dx->intf->dev,
 		 "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
 		 st->missing, st->lost_frames, st->resyncs, st->spliced,
 		 st->garbled, st->bad_hdr, st->bad_video);
 }
 
-static void af9035_stop(struct af9035 *af9035)
+static void dxgrab_stop(struct dxgrab *dx)
 {
-	mutex_lock(&af9035->start_lock);
-	if (WARN_ON_ONCE(!af9035->running))
+	mutex_lock(&dx->start_lock);
+	if (WARN_ON_ONCE(!dx->running))
 		goto unlock;
 
-	if (!--af9035->running && af9035->intf) {
-		dev_dbg(&af9035->intf->dev, "%s\n", __func__);
-		af9035_write_blob(af9035, af9035_stop_stream,
-				  ARRAY_SIZE(af9035_stop_stream));
-		af9035_sleep(af9035);
-		af9035_kill_urbs(af9035);
-		af9035_print_stats(af9035);
+	if (!--dx->running && dx->intf) {
+		dev_dbg(&dx->intf->dev, "%s\n", __func__);
+		af9035_write_blob(dx, dxgrab_stop_stream,
+				  ARRAY_SIZE(dxgrab_stop_stream));
+		af9035_sleep(dx);
+		dxgrab_kill_urbs(dx);
+		dxgrab_print_stats(dx);
 	}
 unlock:
-	mutex_unlock(&af9035->start_lock);
+	mutex_unlock(&dx->start_lock);
 }
 
-static void get_buf_frame(struct af9035 *af9035)
+static void get_buf_frame(struct dxgrab *dx)
 {
-	if (list_empty(&af9035->bufs)) {
-		af9035->cur_buf = af9035->cur_frame = NULL;
+	if (list_empty(&dx->bufs)) {
+		dx->cur_buf = dx->cur_frame = NULL;
 		return;
 	}
 
-	af9035->cur_buf = list_first_entry(&af9035->bufs, struct af9035_buf,
+	dx->cur_buf = list_first_entry(&dx->bufs, struct dxgrab_buf,
 					   list);
-	af9035->cur_frame = vb2_plane_vaddr(&af9035->cur_buf->vb.vb2_buf, 0);
+	dx->cur_frame = vb2_plane_vaddr(&dx->cur_buf->vb.vb2_buf, 0);
 }
 
-static void af9035_complete(struct af9035 *af9035, const u8 *data, unsigned len)
+static void dxgrab_complete(struct dxgrab *dx, const u8 *data, unsigned len)
 {
 	unsigned long flags;
 
 	//print_hex_dump_bytes("pkt: ", DUMP_PREFIX_NONE, data, min(len, 16U));
 
-        spin_lock_irqsave(&af9035->buflock, flags);
+        spin_lock_irqsave(&dx->buflock, flags);
 
-	if (atomic_read(&af9035->video_stream))
-		get_buf_frame(af9035);
+	if (atomic_read(&dx->video_stream))
+		get_buf_frame(dx);
 	else
-		af9035->cur_buf = af9035->cur_frame = NULL;
+		dx->cur_buf = dx->cur_frame = NULL;
 
-	af9035_output_to_frame(af9035, data, len);
+	dxgrab_output_to_frame(dx, data, len);
 
-        spin_unlock_irqrestore(&af9035->buflock, flags);
+        spin_unlock_irqrestore(&dx->buflock, flags);
 }
 
-static void af9035_lost(struct af9035 *af9035, int status)
+static void dxgrab_lost(struct dxgrab *dx, int status)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&af9035->buflock, flags);
-	demux_lost(af9035);
+	spin_lock_irqsave(&dx->buflock, flags);
+	demux_lost(dx);
 	/* before the stream really starts, all frames fail */
-	if (af9035->stats_armed) {
-		af9035->stats.lost_frames++;
-		dev_dbg_ratelimited(&af9035->intf->dev,
+	if (dx->stats_armed) {
+		dx->stats.lost_frames++;
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "lost isoc frame (status %d), %u so far\n",
-				    status, af9035->stats.lost_frames);
+				    status, dx->stats.lost_frames);
 	}
-	spin_unlock_irqrestore(&af9035->buflock, flags);
+	spin_unlock_irqrestore(&dx->buflock, flags);
 }
 
-static void af9035_urb_complete(struct urb *urb)
+static void dxgrab_urb_complete(struct urb *urb)
 {
-        struct af9035 *af9035 = urb->context;
+        struct dxgrab *dx = urb->context;
 	int ret;
 	u8 *b;
 
-/*	dev_dbg(&af9035->intf->dev, "%s: %s urb (%p) completion status=%d length=%d/%d pack_num=%d errors=%d\n",
+/*	dev_dbg(&dx->intf->dev, "%s: %s urb (%p) completion status=%d length=%d/%d pack_num=%d errors=%d\n",
 		__func__,
 		usb_pipetype(urb->pipe) == PIPE_ISOCHRONOUS ? "isoc" : "bulk",
 		urb, urb->status, urb->actual_length,
@@ -2373,7 +2373,7 @@ static void af9035_urb_complete(struct urb *urb)
 	case -ESHUTDOWN:
 		return;
 	default:        /* error */
-		dev_dbg_ratelimited(&af9035->intf->dev,
+		dev_dbg_ratelimited(&dx->intf->dev,
 				    "%s: urb completion failed=%d\n",
 				    __func__, urb->status);
 		break;
@@ -2383,16 +2383,16 @@ static void af9035_urb_complete(struct urb *urb)
 	switch (usb_pipetype(urb->pipe)) {
 	case PIPE_ISOCHRONOUS:
 		for (unsigned i = 0; i < urb->number_of_packets; i++) {
-			/*dev_dbg(&af9035->intf->dev,
+			/*dev_dbg(&dx->intf->dev,
 				"%s: iso frame descriptor %u state=%d len=%d\n",
 				__func__,
 				i, urb->iso_frame_desc[i].status,
 				urb->iso_frame_desc[i].actual_length);*/
 			if (urb->iso_frame_desc[i].status != 0)
-				af9035_lost(af9035,
+				dxgrab_lost(dx,
 					    urb->iso_frame_desc[i].status);
 			else if (urb->iso_frame_desc[i].actual_length > 0)
-				af9035_complete(af9035,
+				dxgrab_complete(dx,
 						b + urb->iso_frame_desc[i].offset,
 						urb->iso_frame_desc[i].actual_length);
 
@@ -2401,74 +2401,74 @@ static void af9035_urb_complete(struct urb *urb)
 		}
 		break;
 	default:
-		dev_err(&af9035->intf->dev,
+		dev_err(&dx->intf->dev,
 			"unknown endpoint type in completion handler\n");
 		return;
 	}
 
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
 	if (ret)
-		dev_dbg(&af9035->intf->dev, "%s: usb_submit_urb() failed=%d\n",
+		dev_dbg(&dx->intf->dev, "%s: usb_submit_urb() failed=%d\n",
 			__func__, ret);
 }
 
-static int af9035_load_fw(struct af9035 *af9035)
+static int af9035_load_fw(struct dxgrab *dx)
 {
 	const struct firmware *fw;
 	int ret;
 
-	ret = request_firmware(&fw, DXGRAB_FIRMWARE, &af9035->intf->dev);
+	ret = request_firmware(&fw, DXGRAB_FIRMWARE, &dx->intf->dev);
 	if (ret < 0) {
-		dev_err(&af9035->intf->dev, "fw request for %s failed\n",
+		dev_err(&dx->intf->dev, "fw request for %s failed\n",
 			DXGRAB_FIRMWARE);
 		return ret;
 	}
 
-	ret = af9035_download_firmware(af9035, fw);
+	ret = af9035_download_firmware(dx, fw);
 	release_firmware(fw);
 	if (ret < 0)
-		dev_err(&af9035->intf->dev, "fw upload failed\n");
+		dev_err(&dx->intf->dev, "fw upload failed\n");
 
 	return ret;
 }
 
-static void af9035_stream_free(struct af9035 *af9035)
+static void dxgrab_stream_free(struct dxgrab *dx)
 {
-	for (unsigned a = 0; a < ARRAY_SIZE(af9035->stream_bufs); a++) {
-		kfree(af9035->stream_bufs[a]);
-		af9035->stream_bufs[a] = NULL;
-		usb_free_urb(af9035->urbs[a]);
-		af9035->urbs[a] = NULL;
+	for (unsigned a = 0; a < ARRAY_SIZE(dx->stream_bufs); a++) {
+		kfree(dx->stream_bufs[a]);
+		dx->stream_bufs[a] = NULL;
+		usb_free_urb(dx->urbs[a]);
+		dx->urbs[a] = NULL;
 	}
 }
 
-static int af9035_stream_init(struct af9035 *af9035)
+static int dxgrab_stream_init(struct dxgrab *dx)
 {
 	/* 15 * 32 * 3072 */
-	struct usb_device *udev = interface_to_usbdev(af9035->intf);
+	struct usb_device *udev = interface_to_usbdev(dx->intf);
 	struct urb *urb;
 
-	for (unsigned i = 0; i < ARRAY_SIZE(af9035->stream_bufs); i++) {
-		af9035->stream_bufs[i] = kcalloc(STREAM_BUFS_PER_URB,
+	for (unsigned i = 0; i < ARRAY_SIZE(dx->stream_bufs); i++) {
+		dx->stream_bufs[i] = kcalloc(STREAM_BUFS_PER_URB,
 						 STREAM_BUF_SIZE, GFP_KERNEL);
-		if (!af9035->stream_bufs[i])
+		if (!dx->stream_bufs[i])
 			goto err;
 
-		af9035->urbs[i] = urb = usb_alloc_urb(STREAM_BUFS_PER_URB,
+		dx->urbs[i] = urb = usb_alloc_urb(STREAM_BUFS_PER_URB,
 						      GFP_KERNEL);
 		if (!urb)
 			goto err;
 
 		urb->dev = udev;
-		urb->context = af9035;
-		urb->complete = af9035_urb_complete;
+		urb->context = dx;
+		urb->complete = dxgrab_urb_complete;
 		urb->pipe = usb_rcvisocpipe(udev, EP_NUM(EP_STREAM_IN));
 		urb->transfer_flags = URB_ISO_ASAP;
 		urb->interval = 1;
 		urb->number_of_packets = STREAM_BUFS_PER_URB;
 		urb->transfer_buffer_length = STREAM_BUFS_PER_URB *
 			STREAM_BUF_SIZE;
-		urb->transfer_buffer = af9035->stream_bufs[i];
+		urb->transfer_buffer = dx->stream_bufs[i];
 
 		for (unsigned j = 0; j < STREAM_BUFS_PER_URB; j++) {
 			urb->iso_frame_desc[j].offset = STREAM_BUF_SIZE * j;
@@ -2478,25 +2478,25 @@ static int af9035_stream_init(struct af9035 *af9035)
 
 	return 0;
 err:
-	af9035_stream_free(af9035);
+	dxgrab_stream_free(dx);
 	return -ENOMEM;
 }
 
-static int af9035_sleep(struct af9035 *af9035)
+static int af9035_sleep(struct dxgrab *dx)
 {
 	unsigned counter = 20;
 	int ret;
 	u8 tmp;
 
-	ret = af9035_wr_reg(af9035, REG_OFDM_SUSPEND, 0x01);
+	ret = af9035_wr_reg(dx, REG_OFDM_SUSPEND, 0x01);
 	if (ret)
 		return ret;
-	ret = af9035_wr_reg(af9035, REG_OFDM_TRIGGER, 0x00);
+	ret = af9035_wr_reg(dx, REG_OFDM_TRIGGER, 0x00);
 	if (ret)
 		return ret;
 
 	do {
-		ret = af9035_rd_reg(af9035, REG_OFDM_SUSPEND, &tmp);
+		ret = af9035_rd_reg(dx, REG_OFDM_SUSPEND, &tmp);
 		if (ret)
 			return ret;
 		if (tmp == 0)
@@ -2504,53 +2504,53 @@ static int af9035_sleep(struct af9035 *af9035)
 		msleep(5);
 	} while (counter-- > 0);
 
-	ret = af9035_rd_reg(af9035, REG_OFDM_POWER, &tmp);
+	ret = af9035_rd_reg(dx, REG_OFDM_POWER, &tmp);
 	if (ret)
 		return ret;
 	tmp |= REG_OFDM_POWER_DOWN;
-	ret = af9035_wr_reg(af9035, REG_OFDM_POWER, tmp);
+	ret = af9035_wr_reg(dx, REG_OFDM_POWER, tmp);
 	if (ret)
 		return ret;
 
 	return 0;
 }
 
-static int af9035_dev_init(struct af9035 *af9035)
+static int dxgrab_dev_init(struct dxgrab *dx)
 {
 	int ret;
 
-	ret = af9035_identify_state(af9035);
+	ret = af9035_identify_state(dx);
 	if (ret < 0)
 		goto err;
 
-	dev_dbg(&af9035->intf->dev, "%s: state=%s\n", __func__,
+	dev_dbg(&dx->intf->dev, "%s: state=%s\n", __func__,
 		 ret == COLD ? "COLD" : "WARM");
 
 	if (ret == COLD) {
-		ret = af9035_load_fw(af9035);
+		ret = af9035_load_fw(dx);
 		if (ret < 0)
 			goto err;
 	}
 
-	ret = af9035_stream_init(af9035);
+	ret = dxgrab_stream_init(dx);
 	if (ret < 0)
 		goto err;
 
 	/* the demodulator is not used, keep it asleep */
-	ret = af9035_sleep(af9035);
+	ret = af9035_sleep(dx);
 	if (ret < 0)
 		goto err_stream;
 
 	return 0;
 err_stream:
-	af9035_stream_free(af9035);
+	dxgrab_stream_free(dx);
 err:
 	return ret;
 }
 
-static void af9035_dev_exit(struct af9035 *af9035)
+static void dxgrab_dev_exit(struct dxgrab *dx)
 {
-	af9035_stream_free(af9035);
+	dxgrab_stream_free(dx);
 }
 
 /*
@@ -2558,10 +2558,10 @@ static void af9035_dev_exit(struct af9035 *af9035)
  * "reg val" to also write it; read to get the selected register's value.
  * Numbers are hexadecimal.
  */
-static ssize_t af9035_dbg_reg_read(struct file *file, char __user *ubuf,
+static ssize_t dxgrab_dbg_reg_read(struct file *file, char __user *ubuf,
 				   size_t count, loff_t *ppos)
 {
-	struct af9035 *af9035 = file->private_data;
+	struct dxgrab *dx = file->private_data;
 	char buf[32];
 	u16 val;
 	int ret, len;
@@ -2569,22 +2569,22 @@ static ssize_t af9035_dbg_reg_read(struct file *file, char __user *ubuf,
 	if (*ppos)
 		return 0;
 
-	mutex_lock(&af9035->start_lock);
-	ret = af9035->intf ? af9035_avf_read(af9035, af9035->dbg_reg, &val) :
+	mutex_lock(&dx->start_lock);
+	ret = dx->intf ? avf_read(dx, dx->dbg_reg, &val) :
 		-ENODEV;
-	mutex_unlock(&af9035->start_lock);
+	mutex_unlock(&dx->start_lock);
 	if (ret)
 		return ret;
 
-	len = scnprintf(buf, sizeof(buf), "%04x: %04x\n", af9035->dbg_reg, val);
+	len = scnprintf(buf, sizeof(buf), "%04x: %04x\n", dx->dbg_reg, val);
 
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
 
-static ssize_t af9035_dbg_reg_write(struct file *file, const char __user *ubuf,
+static ssize_t dxgrab_dbg_reg_write(struct file *file, const char __user *ubuf,
 				    size_t count, loff_t *ppos)
 {
-	struct af9035 *af9035 = file->private_data;
+	struct dxgrab *dx = file->private_data;
 	char buf[32];
 	unsigned int reg, val;
 	int n, ret = 0;
@@ -2599,34 +2599,34 @@ static ssize_t af9035_dbg_reg_write(struct file *file, const char __user *ubuf,
 	if (n < 1 || reg > 0xffff || (n == 2 && val > 0xffff))
 		return -EINVAL;
 
-	mutex_lock(&af9035->start_lock);
-	af9035->dbg_reg = reg;
+	mutex_lock(&dx->start_lock);
+	dx->dbg_reg = reg;
 	if (n == 2)
-		ret = af9035->intf ? af9035_avf_write(af9035, reg, val) : -ENODEV;
-	mutex_unlock(&af9035->start_lock);
+		ret = dx->intf ? avf_write(dx, reg, val) : -ENODEV;
+	mutex_unlock(&dx->start_lock);
 
 	return ret ?: count;
 }
 
-static const struct file_operations af9035_dbg_reg_fops = {
+static const struct file_operations dxgrab_dbg_reg_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
-	.read = af9035_dbg_reg_read,
-	.write = af9035_dbg_reg_write,
+	.read = dxgrab_dbg_reg_read,
+	.write = dxgrab_dbg_reg_write,
 	.llseek = default_llseek,
 };
 
-static void af9035_debugfs_init(struct af9035 *af9035)
+static void dxgrab_debugfs_init(struct dxgrab *dx)
 {
 	char name[64];
 
-	snprintf(name, sizeof(name), KBUILD_MODNAME "-%s", dev_name(&af9035->intf->dev));
-	af9035->debugfs = debugfs_create_dir(name, NULL);
-	debugfs_create_file("avf_reg", 0600, af9035->debugfs, af9035,
-			    &af9035_dbg_reg_fops);
+	snprintf(name, sizeof(name), KBUILD_MODNAME "-%s", dev_name(&dx->intf->dev));
+	dx->debugfs = debugfs_create_dir(name, NULL);
+	debugfs_create_file("avf_reg", 0600, dx->debugfs, dx,
+			    &dxgrab_dbg_reg_fops);
 }
 
-static int af9035_check_endpoints(struct usb_interface *intf)
+static int dxgrab_check_endpoints(struct usb_interface *intf)
 {
 	static const u8 bulk_eps[] = { EP_CMD_OUT, EP_CMD_IN, 0 };
 	const struct usb_host_interface *alt = intf->cur_altsetting;
@@ -2651,10 +2651,10 @@ static int af9035_check_endpoints(struct usb_interface *intf)
 	return -ENODEV;
 }
 
-static int af9035_probe(struct usb_interface *intf,
+static int dxgrab_probe(struct usb_interface *intf,
 			const struct usb_device_id *id)
 {
-	struct af9035 *af9035;
+	struct dxgrab *dx;
 	int ret;
 
 	dev_dbg(&intf->dev, "%s: altset=%u\n", __func__,
@@ -2688,99 +2688,99 @@ static int af9035_probe(struct usb_interface *intf,
 			 intf->cur_altsetting->desc.bAlternateSetting);
 	}
 
-	ret = af9035_check_endpoints(intf);
+	ret = dxgrab_check_endpoints(intf);
 	if (ret) {
 		dev_err(&intf->dev, "unexpected endpoints\n");
 		return ret;
 	}
 
-	af9035 = kzalloc(sizeof(*af9035), GFP_KERNEL);
-	if (!af9035)
+	dx = kzalloc(sizeof(*dx), GFP_KERNEL);
+	if (!dx)
 		return -ENOMEM;
 
-	mutex_init(&af9035->vb2q_lock);
-	mutex_init(&af9035->v4l2_lock);
-	mutex_init(&af9035->usb_lock);
-	mutex_init(&af9035->start_lock);
-	spin_lock_init(&af9035->buflock);
-	INIT_LIST_HEAD(&af9035->bufs);
+	mutex_init(&dx->vb2q_lock);
+	mutex_init(&dx->v4l2_lock);
+	mutex_init(&dx->usb_lock);
+	mutex_init(&dx->start_lock);
+	spin_lock_init(&dx->buflock);
+	INIT_LIST_HEAD(&dx->bufs);
 
-	af9035->intf = usb_get_intf(intf);
+	dx->intf = usb_get_intf(intf);
 
-	ret = af9035_dev_init(af9035);
+	ret = dxgrab_dev_init(dx);
 	if (ret)
 		goto err_free;
 
-	ret = af9035_video_init(af9035);
+	ret = dxgrab_video_init(dx);
 	if (ret)
 		goto err_dev;
 
-	v4l2_device_get(&af9035->v4l2_dev);
+	v4l2_device_get(&dx->v4l2_dev);
 
-	ret = af9035_audio_init(af9035);
+	ret = dxgrab_audio_init(dx);
 	if (ret)
 		goto err_video;
 
-	usb_set_intfdata(intf, af9035);
-	af9035_debugfs_init(af9035);
+	usb_set_intfdata(intf, dx);
+	dxgrab_debugfs_init(dx);
 
 	return 0;
 err_video:
-	af9035_video_free(af9035);
-	af9035_dev_exit(af9035);
-	usb_put_intf(af9035->intf);
-	af9035->intf = NULL;
-	/* v4l2_dev is registered, af9035_release() frees af9035 */
-	v4l2_device_put(&af9035->v4l2_dev);
+	dxgrab_video_free(dx);
+	dxgrab_dev_exit(dx);
+	usb_put_intf(dx->intf);
+	dx->intf = NULL;
+	/* v4l2_dev is registered, dxgrab_release() frees dx */
+	v4l2_device_put(&dx->v4l2_dev);
 	return ret;
 err_dev:
-	af9035_dev_exit(af9035);
+	dxgrab_dev_exit(dx);
 err_free:
-	usb_put_intf(af9035->intf);
-	kfree(af9035);
+	usb_put_intf(dx->intf);
+	kfree(dx);
 	return ret;
 }
 
-static void af9035_disconnect(struct usb_interface *intf)
+static void dxgrab_disconnect(struct usb_interface *intf)
 {
-	struct af9035 *af9035 = usb_get_intfdata(intf);
+	struct dxgrab *dx = usb_get_intfdata(intf);
 
 	usb_set_intfdata(intf, NULL);
 
 	dev_dbg(&intf->dev, "%s: %zu\n", __func__, intf->cur_altsetting - intf->altsetting);
 
-	debugfs_remove_recursive(af9035->debugfs);
-	af9035_audio_free(af9035);
-	af9035_video_free(af9035);
+	debugfs_remove_recursive(dx->debugfs);
+	dxgrab_audio_free(dx);
+	dxgrab_video_free(dx);
 
 	/*
 	 * Kill URBs unconditionally: their buffers are freed below. Clear intf
-	 * under start_lock so that a racing af9035_start() sees it.
+	 * under start_lock so that a racing dxgrab_start() sees it.
 	 */
-	mutex_lock(&af9035->start_lock);
-	af9035_kill_urbs(af9035);
-	usb_put_intf(af9035->intf);
-	af9035->intf = NULL;
-	mutex_unlock(&af9035->start_lock);
+	mutex_lock(&dx->start_lock);
+	dxgrab_kill_urbs(dx);
+	usb_put_intf(dx->intf);
+	dx->intf = NULL;
+	mutex_unlock(&dx->start_lock);
 
-	af9035_dev_exit(af9035);
-	v4l2_device_put(&af9035->v4l2_dev);
+	dxgrab_dev_exit(dx);
+	v4l2_device_put(&dx->v4l2_dev);
 }
 
-static const struct usb_device_id af9035_usb_ids[] = {
+static const struct usb_device_id dxgrab_usb_ids[] = {
 	{ USB_DEVICE(USB_VID_DEXATEK, 0x6105) },
 	{}
 };
-MODULE_DEVICE_TABLE(usb, af9035_usb_ids);
+MODULE_DEVICE_TABLE(usb, dxgrab_usb_ids);
 
-static struct usb_driver af9035_usb_driver = {
+static struct usb_driver dxgrab_usb_driver = {
 	.name           = KBUILD_MODNAME,
-	.probe          = af9035_probe,
-	.disconnect     = af9035_disconnect,
-	.id_table       = af9035_usb_ids
+	.probe          = dxgrab_probe,
+	.disconnect     = dxgrab_disconnect,
+	.id_table       = dxgrab_usb_ids
 };
 
-module_usb_driver(af9035_usb_driver);
+module_usb_driver(dxgrab_usb_driver);
 MODULE_DESCRIPTION("Dexatek USB video grabber (AF9035 + AVF 4910B) driver");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(DXGRAB_FIRMWARE);

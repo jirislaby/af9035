@@ -31,7 +31,7 @@ struct af9035_blob {
  */
 
 /* video decoder init, written before streaming starts */
-static const struct af9035_blob af9035_start_decoder[] = {
+static const struct af9035_blob dxgrab_start_decoder[] = {
 	/* Bridge prep & decoder initial power-up / clock setup */
 	{ .reg = 0x00d91b, 0, 1, { 0x00 } }, /* UNK(00d91b) - likely decoder HW reset GPIO */
 	/* (the driver reads the decoder ID, 0x0106, here) */
@@ -55,12 +55,12 @@ static const struct af9035_blob af9035_start_decoder[] = {
 };
 
 /*
- * The decoder's 8051 code and data, see af9035_avf_load_code(). Register
+ * The decoder's 8051 code and data, see avf_load_code(). Register
  * 0x8000 + n is the 16-bit word at 0x1000 + 2n of its RAM (code and XDATA),
  * with the bytes swapped; below 0x1000, there is its ROM. See
  * decode/avf-code.py to extract it for a disassembler.
  */
-static const struct af9035_blob af9035_avf_code[] = {
+static const struct af9035_blob avf_code[] = {
 	{ .bus = 0x01, .addr = 0x41, 1, 52, { 0x81, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } }, /* 8051 MCU PRAM/XRAM zero-fill / code block */
 	{ .bus = 0x01, .addr = 0x41, 1, 52, { 0x81, 0xf9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaf, 0xc2, 0x81, 0x75, 0x7e, 0x4b, 0x7f, 0x10, 0x7c, 0x03, 0x7d, 0x14, 0x75, 0x36, 0x3d, 0xf0, 0x82, 0x8d, 0x83, 0x8c, 0xa3, 0xe0, 0x83, 0xac, 0x82, 0xad, 0x82, 0x8f, 0x83, 0x8e, 0xa3, 0xf0, 0x83, 0xae, 0x82, 0xaf } }, /* 8051 MCU machine code */
 	{ .bus = 0x01, .addr = 0x41, 1, 30, { 0x82, 0x12, 0xf0, 0xd5, 0x53, 0xe9, 0xea, 0xa8, 0x09, 0x12, 0x12, 0x5b, 0x77, 0x0a, 0x16, 0x02, 0x02, 0xf1, 0x00, 0x14, 0x53, 0x15, 0xfe, 0xa8, 0x02, 0x32, 0x08, 0x0c, 0x53, 0x32 } },
@@ -195,10 +195,10 @@ static const struct af9035_blob af9035_avf_code[] = {
 };
 
 /* video decoder init, continued after the 8051 code is loaded and started */
-static const struct af9035_blob af9035_start_decoder_cont[] = {
+static const struct af9035_blob dxgrab_start_decoder_cont[] = {
 	/*
 	 * Video decoder standard. (The vendor driver writes the Y/Cb/Cr
-	 * transfer curves here, the driver does that in af9035_apply_picture()
+	 * transfer curves here, the driver does that in dxgrab_apply_picture()
 	 * at the end of the stream start.)
 	 */
 	{ .bus = 0x01, .addr = 0x41, 1, 4, { 0x23, 0x06, 0x08, 0x41 } }, /* Video decoder core: H-PLL / subcarrier demodulation */
@@ -330,7 +330,7 @@ static const struct af9035_blob af9035_start_decoder_cont[] = {
  *  - 0xdd2x, 0xdda9, 0xdd22, ...: without them, streaming does not start
  *  - 0xdd11/0xdd13: interface setup (not verified separately)
  */
-static const struct af9035_blob af9035_start_frame[] = {
+static const struct af9035_blob dxgrab_start_frame[] = {
 	{ .reg = 0x80f9ea, 0, 1, { 0xe6 } }, /* TUN_IT9135(00f9ea) - TS/BT.656 frame/packet size byte 0 */
 	{ .reg = 0x80f9eb, 0, 1, { 0x5e } }, /* TUN_IT9135(00f9eb) - TS/BT.656 frame/packet size byte 1 */
 	{ .reg = 0x80f9ec, 0, 1, { 0xb8 } }, /* TUN_IT9135(00f9ec) - TS/BT.656 frame/packet size byte 2 */
@@ -340,9 +340,9 @@ static const struct af9035_blob af9035_start_frame[] = {
 	{ .reg = 0x00dd11, 0, 1, { 0x2f } }, /* dual_mode?? - parallel/TS input interface config (gate closed) */
 	{ .reg = 0x00f41a, 0, 1, { 0x04 } }, /* UNK(00f41a) - USB endpoint / buffer mode */
 	{ .reg = 0x00dd11, 0, 1, { 0x0f } }, /* dual_mode?? - reset parallel input state */
-	{ .reg = 0x00dd13, 0, 1, { 0x3b } }, /* af9035_init - parallel/TS bus polarity & sync mode */
+	{ .reg = 0x00dd13, 0, 1, { 0x3b } }, /* dxgrab_init - parallel/TS bus polarity & sync mode */
 	{ .reg = 0x00dd11, 0, 1, { 0x0f } }, /* dual_mode?? */
-	{ .reg = 0x00dd13, 0, 1, { 0x7b } }, /* af9035_init - enable parallel/TS bus capture */
+	{ .reg = 0x00dd13, 0, 1, { 0x7b } }, /* dxgrab_init - enable parallel/TS bus capture */
 	{ .reg = 0x80f985, 0, 1, { 0x01 } }, /* TUN_IT9135(00f985) - line/field counter reset pulse (assert) */
 	{ .reg = 0x80f985, 0, 1, { 0x00 } }, /* TUN_IT9135(00f985) - line/field counter reset pulse (deassert) */
 	{ .reg = 0x80f99d, 0, 1, { 0x01 } }, /* TUN_IT9135(00f99d) - field sync alignment hold */
@@ -373,7 +373,7 @@ static const struct af9035_blob af9035_start_frame[] = {
  * sets the active window, 0x2100-0x210a (verified: without this block, active
  * video starts two lines earlier).
  */
-static const struct af9035_blob af9035_start_decoder2[] = {
+static const struct af9035_blob dxgrab_start_decoder2[] = {
 	/* H/V sync PLL & lock detection thresholds (0x23xx) */
 	{ .bus = 0x01, .addr = 0x41, 1, 4, { 0x23, 0x81, 0x06, 0x60 } }, /* Sync slicer / clamp level */
 	{ .bus = 0x01, .addr = 0x41, 1, 4, { 0x23, 0x00, 0xc3, 0xf2 } }, /* H-PLL loop gain & lock control */
@@ -421,7 +421,7 @@ static const struct af9035_blob af9035_start_decoder2[] = {
 };
 
 /* starts streaming */
-static const struct af9035_blob af9035_start_stream[] = {
+static const struct af9035_blob dxgrab_start_stream[] = {
 	{ .reg = 0x00dd11, 0, 1, { 0x8f } }, /* dual_mode?? - open data gate (bit 7 = 1) to start USB streaming */
 };
 
@@ -430,7 +430,7 @@ static const struct af9035_blob af9035_start_stream[] = {
  * vendor driver: without it, the next stream start produces garbled packet
  * headers and broken fields.
  */
-static const struct af9035_blob af9035_stop_stream[] = {
+static const struct af9035_blob dxgrab_stop_stream[] = {
 	{ .reg = 0x00d8b5, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b5) - AF9035 GPIO / board power-down */
 	{ .reg = 0x00d8b4, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b4) - AF9035 GPIO */
 	{ .reg = 0x00d8b3, 0, 1, { 0x00 } }, /* TUN_MXL(00d8b3) - AF9035 GPIO */
