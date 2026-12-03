@@ -188,6 +188,7 @@ struct af9035 {
 	 */
 	unsigned field_missing;
 	u16 bad_fields;
+	bool signal;
 	unsigned sequence;
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
@@ -1056,7 +1057,7 @@ static int af9035_has_signal(struct af9035 *af9035)
 	if (time_after(jiffies, last + msecs_to_jiffies(200)))
 		return 0;
 
-	return hweight16(READ_ONCE(af9035->bad_fields)) <= 8;
+	return READ_ONCE(af9035->signal);
 }
 
 static int af9035_enum_input(struct file *file, void *priv,
@@ -1227,6 +1228,15 @@ static int af9035_log_status(struct file *file, void *priv)
 	return 0;
 }
 
+static int af9035_subscribe_event(struct v4l2_fh *fh,
+				  const struct v4l2_event_subscription *sub)
+{
+	if (sub->type == V4L2_EVENT_SOURCE_CHANGE)
+		return v4l2_src_change_event_subscribe(fh, sub);
+
+	return v4l2_ctrl_subscribe_event(fh, sub);
+}
+
 static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_querycap = af9035_querycap,
 	.vidioc_enum_input = af9035_enum_input,
@@ -1241,7 +1251,7 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_g_input = af9035_g_input,
 	.vidioc_s_input = af9035_s_input,
 	.vidioc_log_status = af9035_log_status,
-	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_subscribe_event = af9035_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
@@ -1699,6 +1709,34 @@ static void put_video(struct af9035 *af9035, u32 val, const u8 *data,
 	       data, size);
 }
 
+/*
+ * Without a signal, the decoder still sends fields, but tens of lines are
+ * missing in each of them (and with a signal, almost none). Lost if more than
+ * 8 of the last 16 fields were bad, back if at most 4 were. Notify userspace
+ * of the changes.
+ */
+static void af9035_update_signal(struct af9035 *af9035)
+{
+	static const struct v4l2_event ev = {
+		.type = V4L2_EVENT_SOURCE_CHANGE,
+		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+	};
+	unsigned int bad = hweight16(af9035->bad_fields);
+	bool signal = af9035->signal;
+
+	if (signal && bad > 8)
+		signal = false;
+	else if (!signal && bad <= 4)
+		signal = true;
+
+	if (signal == af9035->signal)
+		return;
+
+	WRITE_ONCE(af9035->signal, signal);
+	dev_dbg(&af9035->intf->dev, "signal %s\n", signal ? "back" : "lost");
+	v4l2_event_queue(&af9035->vdev, &ev);
+}
+
 static void end_of_field(struct af9035 *af9035)
 {
 	struct af9035_buf *buf = af9035->cur_buf;
@@ -1716,6 +1754,7 @@ static void end_of_field(struct af9035 *af9035)
 	if (af9035->field_missing > 4 * PKTS_PER_LINE)
 		af9035->bad_fields |= 1;
 	af9035->field_missing = 0;
+	af9035_update_signal(af9035);
 	af9035->vpkts = 0;
 	af9035->stats_armed = true;
 
@@ -2236,6 +2275,7 @@ static int af9035_start(struct af9035 *af9035)
 	af9035->last_field = 0;
 	af9035->field_missing = 0;
 	af9035->bad_fields = 0;
+	af9035->signal = true;
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
