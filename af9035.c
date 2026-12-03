@@ -29,7 +29,9 @@
 #include <sound/core.h>
 #include <sound/initval.h>
 #include <sound/ac97_codec.h>
+#include <sound/control.h>
 #include <sound/pcm_params.h>
+#include <sound/tlv.h>
 
 #include "blob.h"
 
@@ -141,9 +143,10 @@ struct af9035 {
 	size_t snd_buffer_pos;
 	size_t snd_period_pos;
 
-	/* picture controls, applied on each stream start */
+	/* picture controls and audio volume, applied on each stream start */
 	struct v4l2_ctrl_handler ctrl_handler;
 	int brightness, contrast, saturation;
+	unsigned int volume;
 
 	struct mutex vb2q_lock;
 	struct mutex v4l2_lock;
@@ -464,6 +467,9 @@ static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
 #define AVF_REG_LUT_CB		0x20a2
 #define AVF_REG_LUT_Y		0x20c3
 #define AVF_LUT_SIZE		33
+#define AVF_REG_VOLUME		0x183a	/* 0 - 0x8000, 0x4000 = 1.0 */
+#define  AVF_VOLUME_DEFAULT	0x4000
+#define  AVF_VOLUME_MAX		0x8000
 
 /* the default Y curve, as read from the decoder */
 static const u16 avf_lut_y[AVF_LUT_SIZE] = {
@@ -503,6 +509,11 @@ static int af9035_apply_picture(struct af9035 *af9035)
 					     AVF_LUT_SIZE);
 
 	return ret;
+}
+
+static int af9035_apply_volume(struct af9035 *af9035)
+{
+	return af9035_avf_write(af9035, AVF_REG_VOLUME, af9035->volume);
 }
 
 static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
@@ -1221,6 +1232,8 @@ static int af9035_ctrls_init(struct af9035 *af9035)
 	af9035->brightness = 0;
 	af9035->contrast = 128;
 	af9035->saturation = 128;
+	/* the ALSA control is created later, but streaming may start sooner */
+	af9035->volume = AVF_VOLUME_DEFAULT;
 
 	v4l2_ctrl_handler_init(hdl, 3);
 	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_BRIGHTNESS,
@@ -1993,6 +2006,63 @@ static void af9035_snd_private_free(struct snd_card *card)
 	v4l2_device_put(&af9035->v4l2_dev);
 }
 
+static int snd_af9035_volume_info(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = AVF_VOLUME_MAX;
+
+	return 0;
+}
+
+static int snd_af9035_volume_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *uval)
+{
+	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+
+	uval->value.integer.value[0] = READ_ONCE(af9035->volume);
+
+	return 0;
+}
+
+static int snd_af9035_volume_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *uval)
+{
+	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	long val = uval->value.integer.value[0];
+	int ret = 0, changed;
+
+	if (val < 0 || val > AVF_VOLUME_MAX)
+		return -EINVAL;
+
+	mutex_lock(&af9035->start_lock);
+	changed = af9035->volume != val;
+	af9035->volume = val;
+	/* otherwise applied on stream start */
+	if (changed && af9035->running && af9035->intf)
+		ret = af9035_apply_volume(af9035);
+	mutex_unlock(&af9035->start_lock);
+
+	return ret ?: changed;
+}
+
+/* linear gain: 0 = mute, 0x4000 = 0 dB, 0x8000 = +6.02 dB */
+static const DECLARE_TLV_DB_LINEAR(snd_af9035_volume_tlv, TLV_DB_GAIN_MUTE,
+				   602);
+
+static const struct snd_kcontrol_new snd_af9035_volume = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Capture Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
+		  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.info = snd_af9035_volume_info,
+	.get = snd_af9035_volume_get,
+	.put = snd_af9035_volume_put,
+	.tlv.p = snd_af9035_volume_tlv,
+};
+
 static int af9035_audio_init(struct af9035 *af9035)
 {
 	struct usb_device *udev = interface_to_usbdev(af9035->intf);
@@ -2032,6 +2102,10 @@ static int af9035_audio_init(struct af9035 *af9035)
 	pcm->private_data = af9035;
 
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &snd_af9035_pcm_ops);
+	ret = snd_ctl_add(card, snd_ctl_new1(&snd_af9035_volume, af9035));
+	if (ret < 0)
+		goto err;
+
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS,
 				       NULL, AUDIO_BUFFER, AUDIO_BUFFER);
 
@@ -2138,6 +2212,8 @@ static int af9035_start(struct af9035 *af9035)
 					ARRAY_SIZE(af9035_start_stream));
 	if (!ret)
 		ret = af9035_apply_picture(af9035);
+	if (!ret)
+		ret = af9035_apply_volume(af9035);
 	if (ret) {
 		dev_err(&af9035->intf->dev, "%s: 2nd blob failed\n", __func__);
 		goto err_urbs;
