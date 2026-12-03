@@ -511,6 +511,47 @@ static int af9035_apply_picture(struct af9035 *af9035)
 	return ret;
 }
 
+/*
+ * The decoder runs 8051 code from RAM, mapped at 0x1000 (below, there is its
+ * ROM). Register 0x8000 + n is the word at 0x1000 + 2n, bytes swapped.
+ */
+#define AVF_REG_SYS		0x0000	/* 0x0100: run (?) */
+#define AVF_REG_MCU		0x0003	/* 1: hold the 8051 (?) */
+#define AVF_REG_RAM(addr)	(0x8000 + ((addr) - 0x1000) / 2)
+
+static int af9035_write_blob(struct af9035 *af9035,
+			     const struct af9035_blob *blob, unsigned size);
+
+/* load the 8051 code to the decoder and start it, as the vendor driver does */
+static int af9035_avf_load_code(struct af9035 *af9035)
+{
+	int ret;
+
+	ret = af9035_avf_write(af9035, AVF_REG_MCU, 0x0001);
+	if (!ret)
+		ret = af9035_write_blob(af9035, af9035_avf_code,
+					ARRAY_SIZE(af9035_avf_code));
+	/* 02 14 00 13 at 0x1000: ljmp 0x1400 (the startup code) */
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x1000), 0x1402);
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x1002), 0x1300);
+	/* the mailbox polled by its main loop */
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2fec), 0x0080);
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2fe0), 0x0081);
+	/* variables used by an interrupt handler */
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2eda), 0x0000);
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_RAM(0x2ede), 0x0000);
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_SYS, 0x0100);
+
+	return ret;
+}
+
 static int af9035_apply_volume(struct af9035 *af9035)
 {
 	return af9035_avf_write(af9035, AVF_REG_VOLUME, af9035->volume);
@@ -2190,6 +2231,11 @@ static int af9035_start(struct af9035 *af9035)
 	if (!ret)
 		ret = af9035_write_blob(af9035, af9035_start_decoder + 1,
 					ARRAY_SIZE(af9035_start_decoder) - 1);
+	if (!ret)
+		ret = af9035_avf_load_code(af9035);
+	if (!ret)
+		ret = af9035_write_blob(af9035, af9035_start_decoder_cont,
+					ARRAY_SIZE(af9035_start_decoder_cont));
 	if (!ret)
 		ret = af9035_write_blob(af9035, af9035_start_frame,
 					ARRAY_SIZE(af9035_start_frame));
