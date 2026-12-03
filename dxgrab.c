@@ -908,7 +908,6 @@ static void dxgrab_release(struct v4l2_device *v4l2_dev)
 
 	v4l2_device_unregister(&dx->v4l2_dev);
 	v4l2_ctrl_handler_free(&dx->ctrl_handler);
-	pr_info("%s: FREE\n", __func__);
 	kfree(dx);
 }
 
