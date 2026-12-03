@@ -147,6 +147,7 @@ struct af9035 {
 	struct v4l2_ctrl_handler ctrl_handler;
 	int brightness, contrast, saturation;
 	unsigned int volume;
+	bool audio_on;
 
 	struct mutex vb2q_lock;
 	struct mutex v4l2_lock;
@@ -471,6 +472,8 @@ static int af9035_avf_write_burst(struct af9035 *af9035, u16 reg,
 #define AVF_REG_VOLUME		0x183a	/* 0 - 0x8000, 0x4000 = 1.0 */
 #define  AVF_VOLUME_DEFAULT	0x4000
 #define  AVF_VOLUME_MAX		0x8000
+#define AVF_REG_AUDIO		0x1800	/* 0 mutes the audio */
+#define  AVF_AUDIO_ON		0x7300	/* as the vendor driver writes it */
 
 /* the default Y curve, as the vendor driver writes it */
 static const u16 avf_lut_y[AVF_LUT_SIZE] = {
@@ -555,7 +558,13 @@ static int af9035_avf_load_code(struct af9035 *af9035)
 
 static int af9035_apply_volume(struct af9035 *af9035)
 {
-	return af9035_avf_write(af9035, AVF_REG_VOLUME, af9035->volume);
+	int ret = af9035_avf_write(af9035, AVF_REG_VOLUME, af9035->volume);
+
+	if (!ret)
+		ret = af9035_avf_write(af9035, AVF_REG_AUDIO,
+				       af9035->audio_on ? AVF_AUDIO_ON : 0);
+
+	return ret;
 }
 
 static int af9035_avf_read(struct af9035 *af9035, u16 reg, u16 *val)
@@ -1306,6 +1315,7 @@ static int af9035_ctrls_init(struct af9035 *af9035)
 	af9035->saturation = 128;
 	/* the ALSA control is created later, but streaming may start sooner */
 	af9035->volume = AVF_VOLUME_DEFAULT;
+	af9035->audio_on = true;
 
 	v4l2_ctrl_handler_init(hdl, 3);
 	v4l2_ctrl_new_std(hdl, &af9035_ctrl_ops, V4L2_CID_BRIGHTNESS,
@@ -2171,6 +2181,42 @@ static const struct snd_kcontrol_new snd_af9035_volume = {
 	.tlv.p = snd_af9035_volume_tlv,
 };
 
+static int snd_af9035_switch_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *uval)
+{
+	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+
+	uval->value.integer.value[0] = READ_ONCE(af9035->audio_on);
+
+	return 0;
+}
+
+static int snd_af9035_switch_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *uval)
+{
+	struct af9035 *af9035 = snd_kcontrol_chip(kcontrol);
+	bool on = uval->value.integer.value[0];
+	int ret = 0, changed;
+
+	mutex_lock(&af9035->start_lock);
+	changed = af9035->audio_on != on;
+	af9035->audio_on = on;
+	/* otherwise applied on stream start */
+	if (changed && af9035->running && af9035->intf)
+		ret = af9035_apply_volume(af9035);
+	mutex_unlock(&af9035->start_lock);
+
+	return ret ?: changed;
+}
+
+static const struct snd_kcontrol_new snd_af9035_switch = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = snd_af9035_switch_get,
+	.put = snd_af9035_switch_put,
+};
+
 static int af9035_audio_init(struct af9035 *af9035)
 {
 	struct usb_device *udev = interface_to_usbdev(af9035->intf);
@@ -2211,6 +2257,8 @@ static int af9035_audio_init(struct af9035 *af9035)
 
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &snd_af9035_pcm_ops);
 	ret = snd_ctl_add(card, snd_ctl_new1(&snd_af9035_volume, af9035));
+	if (!ret)
+		ret = snd_ctl_add(card, snd_ctl_new1(&snd_af9035_switch, af9035));
 	if (ret < 0)
 		goto err;
 
