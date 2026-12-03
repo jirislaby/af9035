@@ -72,7 +72,7 @@
 #define WARM			0
 #define COLD			1
 
-#define AF9035_FIRMWARE "af9035.fw"
+#define DXGRAB_FIRMWARE "dxgrab-1d19-6105.fw"
 
 #define STREAM_BUFS		15
 #define STREAM_BUFS_PER_URB	32
@@ -2417,10 +2417,10 @@ static int af9035_load_fw(struct af9035 *af9035)
 	const struct firmware *fw;
 	int ret;
 
-	ret = request_firmware(&fw, AF9035_FIRMWARE, &af9035->intf->dev);
+	ret = request_firmware(&fw, DXGRAB_FIRMWARE, &af9035->intf->dev);
 	if (ret < 0) {
 		dev_err(&af9035->intf->dev, "fw request for %s failed\n",
-			AF9035_FIRMWARE);
+			DXGRAB_FIRMWARE);
 		return ret;
 	}
 
@@ -2783,4 +2783,4 @@ static struct usb_driver af9035_usb_driver = {
 module_usb_driver(af9035_usb_driver);
 MODULE_DESCRIPTION("AF9035 based USB video grabber driver");
 MODULE_LICENSE("GPL");
-MODULE_FIRMWARE(AF9035_FIRMWARE);
+MODULE_FIRMWARE(DXGRAB_FIRMWARE);
