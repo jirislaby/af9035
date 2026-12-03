@@ -6,5 +6,8 @@
 *.mod.c
 Module.symvers
 modules.order
+modules.livepatch
+
+*.mkv
 
 cscope.out
