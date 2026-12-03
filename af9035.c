@@ -1268,6 +1268,7 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_create_bufs = vb2_ioctl_create_bufs,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
@@ -1338,7 +1339,7 @@ static int af9035_video_init(struct af9035 *af9035)
 
 	/* videobuf2 structure */
 	af9035->vb2q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	af9035->vb2q.io_modes = VB2_MMAP | VB2_USERPTR;
+	af9035->vb2q.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
 	af9035->vb2q.drv_priv = af9035;
 	af9035->vb2q.buf_struct_size = sizeof(struct af9035_buf);
 	af9035->vb2q.ops = &af9035_vb2_ops;
