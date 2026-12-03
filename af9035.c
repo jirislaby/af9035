@@ -51,6 +51,21 @@
 #define CMD_GENERIC_I2C_RD	0x2a
 #define CMD_GENERIC_I2C_WR	0x2b
 
+/* endpoints: commands (bulk) and the video/audio stream (isochronous) */
+#define EP_CMD_OUT		0x02
+#define EP_CMD_IN		0x81
+#define EP_STREAM_IN		0x86
+#define EP_NUM(ep)		((ep) & USB_ENDPOINT_NUMBER_MASK)
+
+/* AF9035 registers (the top byte is the mbox; 0x80 seems to be the OFDM part) */
+#define REG_CHIP_VERSION	0x001222	/* version, type (2 bytes) */
+#define REG_PRECHIP_VERSION	0x00384f
+/* OFDM demodulator power (as the af9033 DVB driver puts it to sleep) */
+#define REG_OFDM_SUSPEND	0x80004c	/* 1: request, reads 0 when done */
+#define REG_OFDM_TRIGGER	0x800000
+#define REG_OFDM_POWER		0x80fb24
+#define  REG_OFDM_POWER_DOWN	BIT(3)
+
 #define MAX_XFER_SIZE		64
 #define USB_TIMEOUT		2000	/* ms */
 
@@ -180,7 +195,7 @@ static int af9035_rw(struct af9035 *af9035, u8 *wbuf, u16 wlen,
 
         //dev_dbg(&udev->dev, "%s: >>> %*ph\n", __func__, wlen, wbuf);
 
-        ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, 0x2), wbuf, wlen,
+        ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, EP_NUM(EP_CMD_OUT)), wbuf, wlen,
 			   &actual_length, USB_TIMEOUT);
         if (ret) {
                 dev_err(&udev->dev, "%s: usb_bulk_msg() failed=%d\n",
@@ -195,7 +210,7 @@ static int af9035_rw(struct af9035 *af9035, u8 *wbuf, u16 wlen,
 
         /* an answer is expected */
         if (rbuf && rlen) {
-                ret = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, 0x1),
+                ret = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, EP_NUM(EP_CMD_IN)),
 				   rbuf, rlen, &actual_length, USB_TIMEOUT);
                 if (ret)
                         dev_err(&udev->dev,
@@ -607,11 +622,11 @@ static int af9035_identify_state(struct af9035 *state)
 	struct usb_req req = { CMD_FW_QUERYINFO, 0, sizeof(wbuf), wbuf,
 			sizeof(rbuf), rbuf };
 
-	ret = af9035_rd_regs(state, 0x1222, rbuf, 3);
+	ret = af9035_rd_regs(state, REG_CHIP_VERSION, rbuf, 3);
 	if (ret < 0)
 		goto err;
 
-	ret = af9035_rd_reg(state, 0x384f, &prechip_version);
+	ret = af9035_rd_reg(state, REG_PRECHIP_VERSION, &prechip_version);
 	if (ret < 0)
 		goto err;
 
@@ -2447,7 +2462,7 @@ static int af9035_stream_init(struct af9035 *af9035)
 		urb->dev = udev;
 		urb->context = af9035;
 		urb->complete = af9035_urb_complete;
-		urb->pipe = usb_rcvisocpipe(udev, 0x6);
+		urb->pipe = usb_rcvisocpipe(udev, EP_NUM(EP_STREAM_IN));
 		urb->transfer_flags = URB_ISO_ASAP;
 		urb->interval = 1;
 		urb->number_of_packets = STREAM_BUFS_PER_URB;
@@ -2473,15 +2488,15 @@ static int af9035_sleep(struct af9035 *af9035)
 	int ret;
 	u8 tmp;
 
-	ret = af9035_wr_reg(af9035, 0x80004c, 0x01);
+	ret = af9035_wr_reg(af9035, REG_OFDM_SUSPEND, 0x01);
 	if (ret)
 		return ret;
-	ret = af9035_wr_reg(af9035, 0x800000, 0x00);
+	ret = af9035_wr_reg(af9035, REG_OFDM_TRIGGER, 0x00);
 	if (ret)
 		return ret;
 
 	do {
-		ret = af9035_rd_reg(af9035, 0x80004c, &tmp);
+		ret = af9035_rd_reg(af9035, REG_OFDM_SUSPEND, &tmp);
 		if (ret)
 			return ret;
 		if (tmp == 0)
@@ -2489,11 +2504,11 @@ static int af9035_sleep(struct af9035 *af9035)
 		msleep(5);
 	} while (counter-- > 0);
 
-	ret = af9035_rd_reg(af9035, 0x80fb24, &tmp);
+	ret = af9035_rd_reg(af9035, REG_OFDM_POWER, &tmp);
 	if (ret)
 		return ret;
-	tmp |= 0x08;
-	ret = af9035_wr_reg(af9035, 0x80fb24, tmp);
+	tmp |= REG_OFDM_POWER_DOWN;
+	ret = af9035_wr_reg(af9035, REG_OFDM_POWER, tmp);
 	if (ret)
 		return ret;
 
@@ -2613,7 +2628,7 @@ static void af9035_debugfs_init(struct af9035 *af9035)
 
 static int af9035_check_endpoints(struct usb_interface *intf)
 {
-	static const u8 bulk_eps[] = { 0x02, 0x81, 0 };
+	static const u8 bulk_eps[] = { EP_CMD_OUT, EP_CMD_IN, 0 };
 	const struct usb_host_interface *alt = intf->cur_altsetting;
 
 	if (!usb_check_bulk_endpoints(intf, bulk_eps))
@@ -2622,7 +2637,7 @@ static int af9035_check_endpoints(struct usb_interface *intf)
 	for (unsigned i = 0; i < alt->desc.bNumEndpoints; i++) {
 		const struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
 
-		if (ep->bEndpointAddress != (USB_DIR_IN | 0x6))
+		if (ep->bEndpointAddress != EP_STREAM_IN)
 			continue;
 
 		if (!usb_endpoint_xfer_isoc(ep) ||
