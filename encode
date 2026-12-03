@@ -19,7 +19,7 @@ fi
 ffmpeg \
     -f v4l2 -timestamps mono2abs \
       -input_format uyvy422 -video_size 720x576 -i "$SRC" \
-    -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=af9035 \
+    -f alsa -sample_rate 48000 -ch_layout stereo -i hw:CARD=dxgrab \
     -t 20 \
     -vf setfield=tff,bwdif=send_frame,crop=720:560:0:0 -aspect 4:3 \
     -af 'asetpts=STARTPTS+N/SR/TB' \

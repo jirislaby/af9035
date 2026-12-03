@@ -926,8 +926,8 @@ static int af9035_querycap(struct file *file, void *priv,
 {
         struct af9035 *dev = video_drvdata(file);
 
-        strscpy(cap->driver, "af9035", sizeof(cap->driver));
-        strscpy(cap->card, "af9035", sizeof(cap->card));
+        strscpy(cap->driver, KBUILD_MODNAME, sizeof(cap->driver));
+        strscpy(cap->card, "Dexatek USB video grabber", sizeof(cap->card));
         usb_make_path(interface_to_usbdev(dev->intf), cap->bus_info,
 			sizeof(cap->bus_info));
 
@@ -1252,7 +1252,7 @@ static int af9035_video_init(struct af9035 *af9035)
 	}
 
 	/* Video structure */
-	strscpy(af9035->vdev.name, "af9035", sizeof(af9035->vdev.name));
+	strscpy(af9035->vdev.name, KBUILD_MODNAME, sizeof(af9035->vdev.name));
 	af9035->vdev.v4l2_dev = &af9035->v4l2_dev;
 	af9035->vdev.release = video_device_release_empty;
 	af9035->vdev.fops = &af9035_fops;
@@ -2110,7 +2110,7 @@ static int af9035_audio_init(struct af9035 *af9035)
 	INIT_WORK(&af9035->snd_trigger, snd_af9035_trigger);
 	atomic_set(&af9035->snd_stream, 0);
 
-        ret = snd_card_new(&af9035->intf->dev, SNDRV_DEFAULT_IDX1, "af9035",
+        ret = snd_card_new(&af9035->intf->dev, SNDRV_DEFAULT_IDX1, KBUILD_MODNAME,
 			   THIS_MODULE, 0, &card);
         if (ret < 0)
                 return ret;
@@ -2120,21 +2120,21 @@ static int af9035_audio_init(struct af9035 *af9035)
 	card->private_data = af9035;
 	card->private_free = af9035_snd_private_free;
 
-	strscpy(card->driver, "af9035", sizeof(card->driver));
-	strscpy(card->shortname, "af9035", sizeof(card->shortname));
+	strscpy(card->driver, KBUILD_MODNAME, sizeof(card->driver));
+	strscpy(card->shortname, "Dexatek USB grabber", sizeof(card->shortname));
 	snprintf(card->longname, sizeof(card->longname),
-		 "AF9035 Audio at bus %d device %d", udev->bus->busnum,
+		 "Dexatek USB video grabber at bus %d device %d", udev->bus->busnum,
 		 udev->devnum);
 
 	snd_card_set_dev(card, &af9035->intf->dev);
 
 	af9035->snd = card;
 
-	ret = snd_pcm_new(card, "AF9035 Audio", 0, 0, 1, &pcm);
+	ret = snd_pcm_new(card, "dxgrab audio", 0, 0, 1, &pcm);
 	if (ret < 0)
 		goto err;
 
-	strscpy(pcm->name, "AF9035 Audio Input", sizeof(pcm->name));
+	strscpy(pcm->name, "Dexatek USB grabber audio", sizeof(pcm->name));
 	pcm->info_flags = 0;
 	pcm->private_data = af9035;
 
@@ -2620,7 +2620,7 @@ static void af9035_debugfs_init(struct af9035 *af9035)
 {
 	char name[64];
 
-	snprintf(name, sizeof(name), "af9035-%s", dev_name(&af9035->intf->dev));
+	snprintf(name, sizeof(name), KBUILD_MODNAME "-%s", dev_name(&af9035->intf->dev));
 	af9035->debugfs = debugfs_create_dir(name, NULL);
 	debugfs_create_file("avf_reg", 0600, af9035->debugfs, af9035,
 			    &af9035_dbg_reg_fops);
@@ -2781,6 +2781,6 @@ static struct usb_driver af9035_usb_driver = {
 };
 
 module_usb_driver(af9035_usb_driver);
-MODULE_DESCRIPTION("AF9035 based USB video grabber driver");
+MODULE_DESCRIPTION("Dexatek USB video grabber (AF9035 + AVF 4910B) driver");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(DXGRAB_FIRMWARE);
