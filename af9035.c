@@ -1142,6 +1142,25 @@ static int af9035_s_fmt_vid_cap(struct file *file, void *priv,
 	return 0;
 }
 
+/* 25 frames/s, or 50 fields/s in the alternate mode; it cannot be changed */
+static int af9035_g_parm(struct file *file, void *priv,
+			 struct v4l2_streamparm *parm)
+{
+	struct af9035 *af9035 = video_drvdata(file);
+	struct v4l2_captureparm *cp = &parm->parm.capture;
+
+	if (parm->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+
+	memset(cp, 0, sizeof(*cp));
+	cp->capability = V4L2_CAP_TIMEPERFRAME;
+	cp->timeperframe.numerator = 1;
+	cp->timeperframe.denominator =
+		af9035->field_mode == V4L2_FIELD_ALTERNATE ? 50 : 25;
+
+	return 0;
+}
+
 static int af9035_g_std(struct file *file, void *priv, v4l2_std_id *norm)
 {
 	*norm = V4L2_STD_625_50;
@@ -1215,6 +1234,8 @@ static const struct v4l2_ioctl_ops af9035_ioctl_ops = {
 	.vidioc_g_fmt_vid_cap = af9035_g_fmt_vid_cap,
 	.vidioc_try_fmt_vid_cap = af9035_try_fmt_vid_cap,
 	.vidioc_s_fmt_vid_cap = af9035_s_fmt_vid_cap,
+	.vidioc_g_parm = af9035_g_parm,
+	.vidioc_s_parm = af9035_g_parm,
 	.vidioc_g_std = af9035_g_std,
 	.vidioc_s_std = af9035_s_std,
 	.vidioc_g_input = af9035_g_input,
