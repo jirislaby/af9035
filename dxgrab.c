@@ -150,7 +150,8 @@ struct dxgrab {
 	bool stats_armed;
 	struct {
 		unsigned fields, error_bufs, no_buf, missing, lost_frames,
-			 resyncs, spliced, garbled, bad_hdr, bad_video;
+			 resyncs, spliced, garbled, bad_hdr, bad_video,
+			 all_fields, audio_bytes;
 	} stats;
 	/* last decoder ancillary data (4 user data words) and their changes */
 	u8 anc[4];
@@ -1118,6 +1119,10 @@ static int dxgrab_log_status(struct file *file, void *priv)
 		  "stream: %u missing video packets, %u lost isoc frames, %u resyncs, %u spliced, %u garbled, %u bad headers, %u bad video packets\n",
 		  st->missing, st->lost_frames, st->resyncs, st->spliced,
 		  st->garbled, st->bad_hdr, st->bad_video);
+	/* the device sends 960 stereo S16 samples (3840 bytes) per field */
+	v4l2_info(&dx->v4l2_dev,
+		  "audio: %u bytes in %u fields (%u expected)\n",
+		  st->audio_bytes, st->all_fields, st->all_fields * 3840);
 
 	return 0;
 }
@@ -1666,6 +1671,8 @@ static void end_of_field(struct dxgrab *dx)
 	dx->field_missing = 0;
 	dxgrab_update_signal(dx);
 	dx->vpkts = 0;
+	if (dx->stats_armed)
+		dx->stats.all_fields++;
 	dx->stats_armed = true;
 
 	if (!atomic_read(&dx->video_stream))
@@ -1752,6 +1759,8 @@ static void demux_one(struct dxgrab *dx,
 		end_of_field(dx);
 		break;
 	case TYPE_AUDIO:
+		if (dx->stats_armed)
+			dx->stats.audio_bytes += to_read;
 		if (atomic_read(&dx->snd_stream))
 			write_audio(dx, pkt->data, to_read);
 		break;
