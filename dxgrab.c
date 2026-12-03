@@ -78,7 +78,8 @@
 #define STREAM_BUFS_PER_URB	32
 #define STREAM_BUF_SIZE		3072
 
-#define AUDIO_BUFFER		65536
+/* ~2.7 s of audio, so that userspace hiccups do not overrun it at once */
+#define AUDIO_BUFFER		(512 * 1024)
 
 
 #define AF_PACKET_SIZE		184
@@ -2185,7 +2186,8 @@ static int dxgrab_audio_init(struct dxgrab *dx)
 	if (ret < 0)
 		goto err;
 
-	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS,
+	/* the data are copied in write_audio(), no need for contiguous memory */
+	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC,
 				       NULL, AUDIO_BUFFER, AUDIO_BUFFER);
 
 	ret = snd_card_register(card);
