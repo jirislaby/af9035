@@ -168,6 +168,8 @@ struct dxgrab {
 	/* video packets in the current field and its field bit */
 	unsigned vpkts;
 	bool field, previous_field;
+	/* interlaced: the buffer holds a top field, waiting for the bottom one */
+	bool top_done;
 	/* buffer being filled; filling_ok if it got the field from its start */
 	struct dxgrab_buf *filling;
 	bool filling_ok;
@@ -831,6 +833,7 @@ static void dxgrab_reclaim_buffers(struct dxgrab *dx,
 	spin_lock_irqsave(&dx->buflock, flags);
 	dx->cur_buf = dx->cur_frame = NULL;
 	dx->filling = NULL;
+	dx->top_done = false;
 	while (!list_empty(&dx->bufs)) {
 		struct dxgrab_buf *buf = list_first_entry(&dx->bufs,
 				struct dxgrab_buf, list);
@@ -1630,9 +1633,23 @@ static void dxgrab_update_signal(struct dxgrab *dx)
 	v4l2_event_queue(&dx->vdev, &ev);
 }
 
+/*
+ * An interlaced frame got only one field: fill the lines of the other one by
+ * doubling the lines of the present one.
+ */
+static void dxgrab_double_lines(struct dxgrab *dx, unsigned int field)
+{
+	for (unsigned int row = 0; row < FIELD_LINES; row++)
+		memcpy(dx->cur_frame + (2 * row + !field) * LINE_BYTES,
+		       dx->cur_frame + (2 * row + field) * LINE_BYTES,
+		       LINE_BYTES);
+}
+
 static void end_of_field(struct dxgrab *dx)
 {
 	struct dxgrab_buf *buf = dx->cur_buf;
+	bool interlaced = dx->field_mode != V4L2_FIELD_ALTERNATE;
+	bool single = false;
 	unsigned int sequence;
 
 	if (!dx->vpkts)
@@ -1654,13 +1671,35 @@ static void end_of_field(struct dxgrab *dx)
 	if (!atomic_read(&dx->video_stream))
 		return;
 
+	if (dx->previous_field == dx->field)
+		dev_dbg(&dx->intf->dev, "%s: same field twice (%u)\n",
+			__func__, dx->field);
+	dx->previous_field = dx->field;
+
 	/*
 	 * Count frames even when there is no buffer, so that userspace can see
 	 * the drops. Both fields of a frame share the number.
+	 *
+	 * An interlaced frame is complete after the bottom field. But e.g. at
+	 * transitions between recordings, VCRs send fields of a single parity
+	 * for a while (or skip one): then complete the frame on a second top
+	 * field too, or on a bottom field without a top one. Otherwise, video
+	 * stalls until a bottom field happens to come.
 	 */
-	sequence = dx->sequence;
-	if (dx->field)
-		dx->sequence++;
+	if (interlaced) {
+		if (!dx->field && !dx->top_done) {
+			/* the bottom field goes to the same buffer */
+			dx->top_done = true;
+			return;
+		}
+		single = !dx->field || !dx->top_done;
+		dx->top_done = false;
+		sequence = dx->sequence++;
+	} else {
+		sequence = dx->sequence;
+		if (dx->field)
+			dx->sequence++;
+	}
 
 	if (!buf) {
 		dx->stats.no_buf++;
@@ -1669,19 +1708,12 @@ static void end_of_field(struct dxgrab *dx)
 		return;
 	}
 
-	if (dx->previous_field == dx->field)
-		dev_dbg(&dx->intf->dev, "%s: same field twice (%u)\n",
-			__func__, dx->field);
-	dx->previous_field = dx->field;
-
-	if (dx->field_mode == V4L2_FIELD_ALTERNATE) {
-		buf->vb.field = dx->field ? V4L2_FIELD_BOTTOM :
-			V4L2_FIELD_TOP;
-	} else {
-		/* top field done, the bottom one goes to the same buffer */
-		if (!dx->field)
-			return;
+	if (interlaced) {
 		buf->vb.field = V4L2_FIELD_INTERLACED;
+		if (single && dx->filling == buf)
+			dxgrab_double_lines(dx, dx->field);
+	} else {
+		buf->vb.field = dx->field ? V4L2_FIELD_BOTTOM : V4L2_FIELD_TOP;
 	}
 	buf->vb.sequence = sequence;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
@@ -1693,7 +1725,7 @@ static void end_of_field(struct dxgrab *dx)
 	 * of them, i.e. less than 2 lines), but not more than 4 lines (e.g.
 	 * while the decoder locks after a stream start).
 	 */
-	if (dx->filling == buf && dx->filling_ok &&
+	if (dx->filling == buf && dx->filling_ok && !single &&
 	    dx->filling_missing <= 4 * PKTS_PER_LINE) {
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	} else {
@@ -2209,6 +2241,7 @@ static int dxgrab_start(struct dxgrab *dx)
 	dx->sequence = 0;
 	dx->vpkts = 0;
 	dx->filling = NULL;
+	dx->top_done = false;
 
 	if (dx->intf == NULL) {
 		ret = -ENODEV;
