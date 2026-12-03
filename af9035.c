@@ -52,6 +52,7 @@
 #define CMD_GENERIC_I2C_WR	0x2b
 
 #define MAX_XFER_SIZE		64
+#define USB_TIMEOUT		2000	/* ms */
 
 #define WARM			0
 #define COLD			1
@@ -157,7 +158,6 @@ struct af9035 {
 	bool filling_ok;
 	/* video packets missing in the buffer being filled */
 	unsigned filling_missing;
-	off_t off;
 };
 
 static int af9035_start(struct af9035 *af9035);
@@ -181,7 +181,7 @@ static int af9035_rw(struct af9035 *af9035, u8 *wbuf, u16 wlen,
         //dev_dbg(&udev->dev, "%s: >>> %*ph\n", __func__, wlen, wbuf);
 
         ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, 0x2), wbuf, wlen,
-			   &actual_length, 2000);
+			   &actual_length, USB_TIMEOUT);
         if (ret) {
                 dev_err(&udev->dev, "%s: usb_bulk_msg() failed=%d\n",
                                 KBUILD_MODNAME, ret);
@@ -196,7 +196,7 @@ static int af9035_rw(struct af9035 *af9035, u8 *wbuf, u16 wlen,
         /* an answer is expected */
         if (rbuf && rlen) {
                 ret = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, 0x1),
-				   rbuf, rlen, &actual_length, 2000);
+				   rbuf, rlen, &actual_length, USB_TIMEOUT);
                 if (ret)
                         dev_err(&udev->dev,
                                         "%s: usb_bulk_msg() failed=%d\n",
@@ -241,7 +241,6 @@ static int af9035_ctrl_msg(struct af9035 *state, struct usb_req *req)
 #define REQ_HDR_LEN 4 /* send header size */
 #define ACK_HDR_LEN 3 /* rece header size */
 #define CHECKSUM_LEN 2
-#define USB_TIMEOUT 2000
 	struct usb_interface *intf = state->intf;
 	int ret, wlen, rlen;
 	u16 checksum, tmp_checksum;
@@ -1872,7 +1871,6 @@ static bool af9035_output_to_frame(struct af9035 *af9035,
 
 	while (len) {
 		size = demux_packet(af9035, data, len);
-		af9035->off += size;
 		data += size;
 		len -= size;
 	}
@@ -2197,7 +2195,6 @@ static int af9035_start(struct af9035 *af9035)
 	af9035->sequence = 0;
 	af9035->vpkts = 0;
 	af9035->filling = NULL;
-	af9035->off = 0;
 
 	if (af9035->intf == NULL) {
 		ret = -ENODEV;
